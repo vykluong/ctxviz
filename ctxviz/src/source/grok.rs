@@ -234,23 +234,29 @@ impl GrokStore {
     /// error is returned as is. The main file is never written in either
     /// mode (`READ_ONLY` plus `query_only`). The `read_only_dir_*` tests in
     /// `tests/grok_store.rs` check both branches against the bundled SQLite.
+    ///
+    /// SQLite keeps `-wal` and `-shm` beside the symlink target, not beside
+    /// the link, so both opens and the `-wal` check use the canonical path
+    /// (when it resolves). [`GrokStore::path`] stays the path as given.
     pub fn open(path: impl AsRef<Path>) -> Result<GrokStore> {
         let path = path.as_ref();
-        match GrokStore::open_mode(path, false) {
-            Err(e) if cannot_create_sidecars(&e) && wal_absent(path) => GrokStore::open_mode(path, true),
+        let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        match GrokStore::open_mode(path, &real, false) {
+            Err(e) if cannot_create_sidecars(&e) && wal_absent(&real) => GrokStore::open_mode(path, &real, true),
             r => r,
         }
     }
 
-    /// The open behind [`GrokStore::open`]; `immutable` opens through a
-    /// `file:` URI with `immutable=1`. The schema check is the first read, so
-    /// an error from a `-shm` that cannot be created surfaces here.
-    fn open_mode(path: &Path, immutable: bool) -> Result<GrokStore> {
+    /// The open behind [`GrokStore::open`]: opens `real` (the canonical
+    /// path) and records `path`. `immutable` opens through a `file:` URI with
+    /// `immutable=1`. The schema check is the first read, so an error from a
+    /// `-shm` that cannot be created surfaces here.
+    fn open_mode(path: &Path, real: &Path, immutable: bool) -> Result<GrokStore> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = if immutable {
-            Connection::open_with_flags(immutable_uri(path), flags | OpenFlags::SQLITE_OPEN_URI)
+            Connection::open_with_flags(immutable_uri(real), flags | OpenFlags::SQLITE_OPEN_URI)
         } else {
-            Connection::open_with_flags(path, flags)
+            Connection::open_with_flags(real, flags)
         }
         .with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(50))?;

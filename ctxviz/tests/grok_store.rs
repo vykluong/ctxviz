@@ -1,8 +1,8 @@
 //! The Grok session reader over synthetic `session.sqlite` databases: lookup
 //! by id, breakdown decode through `SessionStore`, a missing manifest, an
 //! oversized blob, invalid ids, views posing as tables, malformed or NULL
-//! manifests, bad root ids, a concurrent writer, read-only session dirs, and
-//! the doctor report.
+//! manifests, bad root ids, a concurrent writer, read-only session dirs
+//! (also behind a symlink), and the doctor report.
 
 mod common;
 
@@ -219,38 +219,68 @@ fn root_id_must_be_64_hex_digits() {
 
 #[test]
 fn reader_sees_last_commit_while_a_writer_holds_the_wal() {
+    use common::{hex, root_blob, Details};
     let home = TempDir::new("grok-concurrent");
     let path = write_synthetic_grok_session(&home);
-    let committed = GrokStore::open(&path).unwrap().latest_root_id().unwrap().unwrap();
+    let original = GrokStore::open(&path).unwrap().latest_root_id().unwrap().unwrap();
 
     let writer = Connection::open(&path).unwrap();
-    // A tiny cache makes the uncommitted pages spill into the WAL.
+    // No checkpoints: the committed change below stays in the WAL only.
+    writer.execute_batch("pragma wal_autocheckpoint=0;").unwrap();
+    let manifest = |id: &str| format!(r#"{{"sessionId":"s","latestRootBlobIdHex":"{id}"}}"#);
+    let in_wal = hex(&synthetic::root_id(2, 0));
+    let ids = [synthetic::message_id(1), synthetic::message_id(2)];
+    let details = Details { used: 4400, max: synthetic_grok::MAX_TOKENS, categories: &synthetic_grok::BREAKDOWN };
+    writer.execute_batch("begin immediate").unwrap();
+    writer
+        .execute(
+            "insert into cursorDiskKV values(?, ?)",
+            rusqlite::params![
+                format!("agentKv:blob:{in_wal}"),
+                root_blob(&ids, 0, Some(&details), synthetic::CREATED_AT)
+            ],
+        )
+        .unwrap();
+    writer.execute("update ItemTable set value=? where key='agentHost:sessionManifest'", [manifest(&in_wal)]).unwrap();
+    writer.execute_batch("commit").unwrap();
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0, "the commit did not reach the WAL");
+    // The main file alone still has the original manifest.
+    let main_only = Connection::open_with_flags(
+        format!("file:{}?immutable=1", path.display()),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .unwrap();
+    let raw: Vec<u8> = main_only
+        .query_row("select value from ItemTable where key='agentHost:sessionManifest'", [], |r| r.get(0))
+        .unwrap();
+    assert!(String::from_utf8(raw).unwrap().contains(&original), "the commit was checkpointed");
+    drop(main_only);
+
+    // A second change, held uncommitted; a tiny cache spills it into the WAL.
     writer.execute_batch("pragma cache_size=1; begin immediate;").unwrap();
     for i in 0..200 {
         writer.execute("insert into cursorDiskKV values(?, zeroblob(4096))", [format!("agentKv:blob:pad{i}")]).unwrap();
     }
-    let other = "ee".repeat(32);
+    let uncommitted = "ee".repeat(32);
     writer
-        .execute(
-            "update ItemTable set value=? where key='agentHost:sessionManifest'",
-            [format!(r#"{{"sessionId":"s","latestRootBlobIdHex":"{other}"}}"#)],
-        )
+        .execute("update ItemTable set value=? where key='agentHost:sessionManifest'", [manifest(&uncommitted)])
         .unwrap();
-    let mut wal = path.clone().into_os_string();
-    wal.push("-wal");
-    assert!(std::fs::metadata(&wal).unwrap().len() > 0, "the write did not reach the WAL");
 
+    // The reader sees the committed-in-WAL state, not the uncommitted one.
     let start = std::time::Instant::now();
     let store = SessionStore::open(&path).unwrap();
-    assert_eq!(store.session().latest_root_id().unwrap(), Some(committed.clone()));
+    assert_eq!(store.session().latest_root_id().unwrap(), Some(in_wal.clone()));
     let DetailsLookup::Found(td) = store.session().token_details().unwrap() else { panic!("no token details") };
-    assert_eq!(td.used_tokens, synthetic_grok::USED_TOKENS);
-    assert_eq!(store.session().max_pos().unwrap(), 4);
+    assert_eq!(td.used_tokens, 4400);
+    assert_eq!(store.session().max_pos().unwrap(), 5);
     assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+    drop(store);
 
     writer.execute_batch("commit").unwrap();
     // A fresh read after the commit sees it.
-    assert_eq!(GrokStore::open(&path).unwrap().latest_root_id().unwrap(), Some(other));
+    assert_eq!(GrokStore::open(&path).unwrap().latest_root_id().unwrap(), Some(uncommitted));
 }
 
 /// Restores a dir's mode on drop, so the temp dir stays removable.
@@ -333,6 +363,31 @@ fn read_only_dir_with_wal_does_not_fall_back() {
     let err = format!("{:#}", GrokStore::open(&path).err().expect("opened despite a -wal it cannot index"));
     // SQLITE_CANTOPEN: -shm cannot be created next to the existing -wal.
     assert!(err.to_lowercase().contains("unable to open"), "{err}");
+}
+
+#[test]
+fn symlinked_db_with_wal_beside_the_target_does_not_fall_back() {
+    let home = TempDir::new("grok-ro-symlink");
+    let src = write_synthetic_grok_session(&home);
+    // The real dir: the database and a non-empty -wal, no -shm, read-only.
+    let writer = Connection::open(&src).unwrap();
+    writer.execute("insert into cursorDiskKV values('agentKv:blob:late', x'00')", []).unwrap();
+    let real_dir = home.join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let real = real_dir.join("session.sqlite");
+    std::fs::copy(&src, &real).unwrap();
+    std::fs::copy(sidecar(&src, "-wal"), sidecar(&real, "-wal")).unwrap();
+    drop(writer);
+    // The link lives in a dir with no -wal of its own.
+    let link_dir = home.join("link");
+    std::fs::create_dir_all(&link_dir).unwrap();
+    let link = link_dir.join("session.sqlite");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(!sidecar(&link, "-wal").exists());
+    let Some(_guard) = read_only(&real_dir) else { return };
+    let err = format!("{:#}", GrokStore::open(&link).err().expect("took the immutable fallback through a symlink"));
+    assert!(err.to_lowercase().contains("unable to open"), "{err}");
+    assert!(!sidecar(&link, "-wal").exists() && !sidecar(&link, "-shm").exists());
 }
 
 #[test]
