@@ -1,6 +1,8 @@
 //! The Grok session reader over synthetic `session.sqlite` databases: lookup
 //! by id, breakdown decode through `SessionStore`, a missing manifest, an
-//! oversized blob, invalid ids, and views posing as tables.
+//! oversized blob, invalid ids, views posing as tables, malformed or NULL
+//! manifests, bad root ids, a concurrent writer, read-only session dirs, and
+//! the doctor report.
 
 mod common;
 
@@ -87,7 +89,7 @@ fn missing_manifest_is_missing_not_an_error() {
 
     // A manifest naming a root that is not there yet is transient.
     let b = GrokSessionBuilder::create(&dir, "dangling");
-    b.manifest("dangling", "cd");
+    b.manifest("dangling", &"cd".repeat(32));
     let store = SessionStore::open(b.finish()).unwrap();
     let err = format!("{:#}", store.session().token_details().unwrap_err());
     assert!(err.contains("not visible yet"), "{err}");
@@ -141,4 +143,227 @@ fn views_and_foreign_schemas_are_rejected() {
     common::StoreBuilder::create(&p).finish();
     let err = format!("{:#}", SessionStore::open(&p).err().unwrap());
     assert!(err.contains("not a Grok session store"), "{err}");
+}
+
+/// A raw `ItemTable` manifest row; `value` is bound as given.
+fn raw_manifest(path: &std::path::Path, value: rusqlite::types::Value) {
+    let c = Connection::open(path).unwrap();
+    c.execute("insert into ItemTable values('agentHost:sessionManifest', ?)", [value]).unwrap();
+}
+
+#[test]
+fn null_or_numeric_manifest_is_missing() {
+    use rusqlite::types::Value;
+    for (n, value) in [Value::Null, Value::Integer(5), Value::Real(1.5)].into_iter().enumerate() {
+        let dir = TempDir::new("grok-null-manifest");
+        let path = GrokSessionBuilder::create_at(&dir.join("session.sqlite")).finish();
+        raw_manifest(&path, value);
+        let store = SessionStore::open(&path).unwrap();
+        assert!(matches!(store.session().token_details().unwrap(), DetailsLookup::Missing), "case {n}");
+        assert!(store.session().head().unwrap().is_none(), "case {n}");
+        assert_eq!(store.session().latest_root_id().unwrap(), None, "case {n}");
+    }
+}
+
+#[test]
+fn malformed_manifest_json_is_a_clean_error() {
+    use rusqlite::types::Value;
+    let cases = [
+        "{not json",
+        // serde_json quotes the offending string; the error must not carry it raw.
+        "{\"latestRootBlobIdHex\": \"\", \"createdAtMs\": \"\u{1b}]0;pwn\u{7}\"}",
+    ];
+    for body in cases {
+        let dir = TempDir::new("grok-bad-manifest");
+        let path = GrokSessionBuilder::create_at(&dir.join("session.sqlite")).finish();
+        raw_manifest(&path, Value::Text(body.into()));
+        let store = SessionStore::open(&path).unwrap();
+        let err = format!("{:#}", store.session().token_details().unwrap_err());
+        assert!(err.contains("not the expected JSON"), "{err}");
+        assert!(ctxviz::text::is_clean(&err), "{err:?}");
+        assert!(store.session().head().is_err());
+    }
+}
+
+#[test]
+fn root_id_must_be_64_hex_digits() {
+    let bad = [
+        "cd".to_string(),
+        "ab".repeat(31),
+        "ab".repeat(33),
+        "zz".repeat(32),
+        format!("{}\u{1b}]0;pwn\u{7}", "a".repeat(55)),
+    ];
+    for id in &bad {
+        let dir = TempDir::new("grok-bad-root");
+        let b = GrokSessionBuilder::create(&dir, "s");
+        b.manifest("s", id);
+        let store = SessionStore::open(b.finish()).unwrap();
+        for err in [
+            format!("{:#}", store.session().token_details().unwrap_err()),
+            format!("{:#}", store.session().head().unwrap_err()),
+            format!("{:#}", store.session().latest_root_id().unwrap_err()),
+        ] {
+            assert!(err.contains("latestRootBlobIdHex is not a 64-digit hex blob id"), "{err}");
+            assert!(!err.contains(id.as_str()) && !err.contains("pwn"), "{err:?}");
+        }
+    }
+    // Uppercase is accepted; the missing blob is then the transient case.
+    let dir = TempDir::new("grok-upper-root");
+    let b = GrokSessionBuilder::create(&dir, "s");
+    b.manifest("s", &"CD".repeat(32));
+    let store = SessionStore::open(b.finish()).unwrap();
+    let err = format!("{:#}", store.session().token_details().unwrap_err());
+    assert!(err.contains("not visible yet"), "{err}");
+}
+
+#[test]
+fn reader_sees_last_commit_while_a_writer_holds_the_wal() {
+    let home = TempDir::new("grok-concurrent");
+    let path = write_synthetic_grok_session(&home);
+    let committed = GrokStore::open(&path).unwrap().latest_root_id().unwrap().unwrap();
+
+    let writer = Connection::open(&path).unwrap();
+    // A tiny cache makes the uncommitted pages spill into the WAL.
+    writer.execute_batch("pragma cache_size=1; begin immediate;").unwrap();
+    for i in 0..200 {
+        writer.execute("insert into cursorDiskKV values(?, zeroblob(4096))", [format!("agentKv:blob:pad{i}")]).unwrap();
+    }
+    let other = "ee".repeat(32);
+    writer
+        .execute(
+            "update ItemTable set value=? where key='agentHost:sessionManifest'",
+            [format!(r#"{{"sessionId":"s","latestRootBlobIdHex":"{other}"}}"#)],
+        )
+        .unwrap();
+    let mut wal = path.clone().into_os_string();
+    wal.push("-wal");
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0, "the write did not reach the WAL");
+
+    let start = std::time::Instant::now();
+    let store = SessionStore::open(&path).unwrap();
+    assert_eq!(store.session().latest_root_id().unwrap(), Some(committed.clone()));
+    let DetailsLookup::Found(td) = store.session().token_details().unwrap() else { panic!("no token details") };
+    assert_eq!(td.used_tokens, synthetic_grok::USED_TOKENS);
+    assert_eq!(store.session().max_pos().unwrap(), 4);
+    assert!(start.elapsed() < std::time::Duration::from_secs(2), "{:?}", start.elapsed());
+
+    writer.execute_batch("commit").unwrap();
+    // A fresh read after the commit sees it.
+    assert_eq!(GrokStore::open(&path).unwrap().latest_root_id().unwrap(), Some(other));
+}
+
+/// Restores a dir's mode on drop, so the temp dir stays removable.
+struct RestoreMode(std::path::PathBuf, u32);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+
+/// Make `dir` read-only; `None` when writes still succeed (root).
+fn read_only(dir: &std::path::Path) -> Option<RestoreMode> {
+    use std::os::unix::fs::PermissionsExt;
+    let guard = RestoreMode(dir.to_path_buf(), 0o755);
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = dir.join("probe");
+    if std::fs::write(&probe, b"").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        eprintln!("skipping: the read-only dir is still writable (running as root?)");
+        return None;
+    }
+    Some(guard)
+}
+
+fn sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(suffix);
+    p.into()
+}
+
+#[test]
+fn read_only_dir_without_wal_falls_back_to_immutable() {
+    let home = TempDir::new("grok-ro-dir");
+    let path = write_synthetic_grok_session(&home);
+    // The builder's connection closed cleanly: no sidecars remain.
+    for s in ["-wal", "-shm"] {
+        assert!(!sidecar(&path, s).exists(), "{s} left behind");
+    }
+    let dir = path.parent().unwrap();
+    let Some(_guard) = read_only(dir) else { return };
+
+    // A plain read-only open of the WAL database cannot create -wal/-shm;
+    // the bundled SQLite reports SQLITE_READONLY_DIRECTORY.
+    let plain = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|c| c.query_row("select count(*) from sqlite_master", [], |r| r.get::<_, i64>(0)));
+    let Err(rusqlite::Error::SqliteFailure(f, _)) = &plain else { panic!("plain open: {plain:?}") };
+    assert!(
+        f.code == rusqlite::ErrorCode::CannotOpen || f.extended_code == rusqlite::ffi::SQLITE_READONLY_DIRECTORY,
+        "plain open: {plain:?}"
+    );
+
+    // GrokStore retries with immutable=1 and reads the whole session.
+    let store = SessionStore::open(&path).unwrap();
+    let DetailsLookup::Found(td) = store.session().token_details().unwrap() else { panic!("no token details") };
+    assert_eq!(td.used_tokens, synthetic_grok::USED_TOKENS);
+    assert!(store.session().head().unwrap().is_some());
+    drop(store);
+    for s in ["-wal", "-shm"] {
+        assert!(!sidecar(&path, s).exists(), "{s} created");
+    }
+}
+
+#[test]
+fn read_only_dir_with_wal_does_not_fall_back() {
+    let home = TempDir::new("grok-ro-wal");
+    let src = write_synthetic_grok_session(&home);
+    // Copy the database and a non-empty -wal (but no -shm) while a writer
+    // holds them open, so the WAL has frames the main file lacks.
+    let writer = Connection::open(&src).unwrap();
+    writer.execute("insert into cursorDiskKV values('agentKv:blob:late', x'00')", []).unwrap();
+    let dir = home.join("copy");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("session.sqlite");
+    std::fs::copy(&src, &path).unwrap();
+    std::fs::copy(sidecar(&src, "-wal"), sidecar(&path, "-wal")).unwrap();
+    drop(writer);
+    let Some(_guard) = read_only(&dir) else { return };
+    let err = format!("{:#}", GrokStore::open(&path).err().expect("opened despite a -wal it cannot index"));
+    // SQLITE_CANTOPEN: -shm cannot be created next to the existing -wal.
+    assert!(err.to_lowercase().contains("unable to open"), "{err}");
+}
+
+#[test]
+fn doctor_reports_a_valid_grok_session() {
+    use ctxviz::commands::{doctor, StoreArgs};
+    let home = TempDir::new("grok-doctor");
+    let path = write_synthetic_grok_session(&home);
+    let args =
+        doctor::Args { store: StoreArgs { chat: None, cwd: None, latest: false, source: None }, depth: 4, repeat: 3 };
+    let mut out = Vec::new();
+    let code = doctor::report(&path, &args, &mut out).unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(code, 0, "{text}");
+    assert!(ctxviz::text::is_clean(&text), "{text:?}");
+    let root = common::hex(&synthetic::root_id(1, 0));
+    for line in [
+        "source: grok".to_string(),
+        format!("sessionId: {}", synthetic_grok::SESSION_ID),
+        format!("title: {}", synthetic_grok::TITLE),
+        format!("model: {}", synthetic_grok::MODEL),
+        "blobs: 4 (max rowid 4)".to_string(),
+        format!("latestRootBlobIdHex: {root}"),
+        "structural root test: pass".to_string(),
+        "message ids: 2".to_string(),
+        format!(
+            "token details: used {} / max {}, 3 categories",
+            synthetic_grok::USED_TOKENS,
+            synthetic_grok::MAX_TOKENS
+        ),
+    ] {
+        assert!(text.contains(&line), "missing {line:?} in\n{text}");
+    }
+    assert!(!text.contains("WARN"), "{text}");
 }

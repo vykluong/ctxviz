@@ -161,25 +161,43 @@ impl GrokStore {
     /// `trusted_schema=OFF`, `query_only=1`. Fails unless `ItemTable` and
     /// `cursorDiskKV` are real tables.
     ///
-    /// Open mode: a plain `SQLITE_OPEN_READ_ONLY` open, not `immutable=1`.
-    /// The read-only connection takes the normal WAL read locks and reads
-    /// through `-wal`/`-shm`, so every query sees one committed snapshot even
-    /// while Grok writes. `immutable=1` skips both the WAL and all locking:
-    /// it would miss everything not yet checkpointed into the main file (a
-    /// stale read) and could read pages mid-checkpoint (a torn read), and
-    /// neither is detectable afterwards. The main file is never written
-    /// (`READ_ONLY` plus `query_only`). The cost is the same as for Cursor
-    /// stores: when Grok has closed the session cleanly, no `-wal`/`-shm`
-    /// exist and the bundled SQLite creates an empty `-wal` and a `-shm`
-    /// next to the database; while the session is live they already exist.
-    /// The capture's `SQLITE_CANTOPEN` came from the macOS `sqlite3` CLI,
-    /// which refuses to create those files from a read-only connection; the
-    /// bundled SQLite does not.
+    /// Open mode: first a plain `SQLITE_OPEN_READ_ONLY` open. It takes the
+    /// normal WAL read locks and reads through `-wal`/`-shm`, so every query
+    /// sees one committed snapshot even while Grok writes. A WAL reader needs
+    /// `-wal` and `-shm` to exist or be creatable: when Grok has closed the
+    /// session cleanly, neither exists and SQLite creates them next to the
+    /// database (an empty `-wal` and a `-shm`). In a directory ctxviz cannot
+    /// write to, that fails: the bundled SQLite reports
+    /// `SQLITE_READONLY_DIRECTORY` when neither file exists, and other
+    /// builds or states report `SQLITE_CANTOPEN`.
+    ///
+    /// Only then, and only when no `-wal` file exists, the open is retried
+    /// once with `immutable=1`. That mode skips the WAL and all locking, which
+    /// would give stale or torn reads while a WAL holds pages not yet
+    /// checkpointed; with no `-wal` there is nothing to miss, so the main file
+    /// is the whole database. When a `-wal` exists (or cannot be checked) the
+    /// error is returned as is. The main file is never written in either
+    /// mode (`READ_ONLY` plus `query_only`). The `read_only_dir_*` tests in
+    /// `tests/grok_store.rs` check both branches against the bundled SQLite.
     pub fn open(path: impl AsRef<Path>) -> Result<GrokStore> {
-        let path = path.as_ref().to_path_buf();
-        let conn =
-            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                .with_context(|| format!("opening {}", path.display()))?;
+        let path = path.as_ref();
+        match GrokStore::open_mode(path, false) {
+            Err(e) if cannot_create_sidecars(&e) && wal_absent(path) => GrokStore::open_mode(path, true),
+            r => r,
+        }
+    }
+
+    /// The open behind [`GrokStore::open`]; `immutable` opens through a
+    /// `file:` URI with `immutable=1`. The schema check is the first read, so
+    /// an error from a `-shm` that cannot be created surfaces here.
+    fn open_mode(path: &Path, immutable: bool) -> Result<GrokStore> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = if immutable {
+            Connection::open_with_flags(immutable_uri(path), flags | OpenFlags::SQLITE_OPEN_URI)
+        } else {
+            Connection::open_with_flags(path, flags)
+        }
+        .with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(Duration::from_millis(50))?;
         harden(&conn).with_context(|| format!("hardening connection to {}", path.display()))?;
         for table in ["ItemTable", "cursorDiskKV"] {
@@ -189,44 +207,61 @@ impl GrokStore {
                 .with_context(|| format!("reading schema of {}", path.display()))?;
             match kind.as_deref() {
                 Some("table") => {}
-                Some(other) => bail!("{}: `{table}` is a {other}, not a table", path.display()),
+                Some(other) => {
+                    bail!("{}: `{table}` is a {}, not a table", path.display(), text::sanitize_single_line(other))
+                }
                 None => bail!("{}: no `{table}` table; not a Grok session store", path.display()),
             }
         }
-        Ok(GrokStore { path, conn })
+        Ok(GrokStore { path: path.to_path_buf(), conn })
     }
 
     pub fn conn(&self) -> &Connection {
         &self.conn
     }
 
-    /// Raw `ItemTable` value for `key`, capped at [`MAX_META_BYTES`].
+    /// Raw `ItemTable` value for `key`, capped at [`MAX_META_BYTES`]. A value
+    /// that is neither text nor a blob (NULL, a number) counts as absent.
     pub fn item(&self, key: &str) -> Result<Option<Vec<u8>>> {
         let row = self
             .conn
             .query_row(
-                "select octet_length(value), case when octet_length(value) <= ?2 then value end \
+                "select typeof(value) in ('text', 'blob'), octet_length(value), \
+                 case when octet_length(value) <= ?2 then value end \
                  from ItemTable where key=?1",
                 rusqlite::params![key, MAX_META_BYTES],
-                |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), value_bytes(r.get_ref(1)?))),
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, Option<i64>>(1)?.unwrap_or(0), value_bytes(r.get_ref(2)?))),
             )
             .optional()?;
         match row {
-            Some((len, _)) if len > MAX_META_BYTES => bail!("{key} is {len} bytes (limit {MAX_META_BYTES})"),
-            Some((_, data)) => Ok(Some(data)),
-            None => Ok(None),
+            Some((false, _, _)) | None => Ok(None),
+            Some((_, len, _)) if len > MAX_META_BYTES => bail!("{key} is {len} bytes (limit {MAX_META_BYTES})"),
+            Some((_, _, data)) => Ok(Some(data)),
         }
     }
 
     /// `ItemTable` value for `key` parsed as JSON; `None` when absent.
     fn item_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
         let Some(data) = self.item(key)? else { return Ok(None) };
-        serde_json::from_slice(&data).with_context(|| format!("{key} is not the expected JSON")).map(Some)
+        // serde_json messages can quote store text: sanitize them.
+        serde_json::from_slice(&data)
+            .map_err(|e| {
+                anyhow::anyhow!("{key} is not the expected JSON: {}", text::sanitize_single_line(&e.to_string()))
+            })
+            .map(Some)
     }
 
-    /// The session manifest, or `None` when the row is missing.
+    /// The session manifest, or `None` when the row is missing or not text.
+    /// A non-empty `latestRootBlobIdHex` that is not [`valid_blob_id`] is an
+    /// error (which does not quote the value).
     pub fn manifest(&self) -> Result<Option<Manifest>> {
-        self.item_json(MANIFEST_KEY)
+        let manifest: Option<Manifest> = self.item_json(MANIFEST_KEY)?;
+        if let Some(id) = manifest.as_ref().and_then(|m| m.latest_root_blob_id_hex.as_deref()) {
+            if !id.is_empty() && !valid_blob_id(id) {
+                bail!("{MANIFEST_KEY}: latestRootBlobIdHex is not a 64-digit hex blob id");
+            }
+        }
+        Ok(manifest)
     }
 
     /// Cheap probe for change detection.
@@ -264,7 +299,9 @@ impl GrokStore {
             )
             .optional()?;
         match row {
-            Some((len, _)) if len > MAX_BLOB_BYTES => bail!("blob {id} is {len} bytes (limit {MAX_BLOB_BYTES})"),
+            Some((len, _)) if len > MAX_BLOB_BYTES => {
+                bail!("blob {} is {len} bytes (limit {MAX_BLOB_BYTES})", text::sanitize_single_line(id))
+            }
             Some((_, data)) => Ok(Some(data)),
             None => Ok(None),
         }
@@ -288,6 +325,46 @@ impl GrokStore {
     pub fn max_rowid(&self) -> Result<i64> {
         Ok(self.conn.query_row("select coalesce(max(rowid), 0) from cursorDiskKV", [], |r| r.get(0))?)
     }
+}
+
+/// Whether `id` is a blob id: exactly 64 hex digits (sha256), either case.
+pub fn valid_blob_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `e` carries `SQLITE_CANTOPEN` or `SQLITE_READONLY_DIRECTORY`
+/// anywhere in its chain: the two ways a WAL reader reports that it could
+/// not create `-wal`/`-shm`.
+fn cannot_create_sidecars(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(c.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _))
+            if f.code == rusqlite::ErrorCode::CannotOpen
+                || f.extended_code == rusqlite::ffi::SQLITE_READONLY_DIRECTORY)
+    })
+}
+
+/// True only when `<path>-wal` is known not to exist (an unreadable dir
+/// that hides it counts as present).
+fn wal_absent(path: &Path) -> bool {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    matches!(std::fs::symlink_metadata(wal), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// `file:` URI for `path` with `immutable=1`. Every byte outside the
+/// unreserved set and `/` is percent-encoded, so `?`, `#`, and `%` in a
+/// path cannot change the query.
+fn immutable_uri(path: &Path) -> String {
+    let mut uri = String::from("file:");
+    for &b in path.as_os_str().as_encoded_bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            uri.push(b as char);
+        } else {
+            uri.push_str(&format!("%{b:02X}"));
+        }
+    }
+    uri.push_str("?immutable=1");
+    uri
 }
 
 /// manifest -> latestRootBlobIdHex -> root blob -> full root decode.
@@ -365,6 +442,18 @@ mod tests {
         assert!(err.contains("$GROK_HOME"), "{err}");
         // A relative override is not skipped in favor of the next one.
         assert!(resolve(Some("rel"), Some("/gh")).is_err());
+    }
+
+    #[test]
+    fn blob_ids_and_uris() {
+        assert!(valid_blob_id(&"ab".repeat(32)));
+        assert!(valid_blob_id(&"AB".repeat(32)));
+        for bad in
+            ["", "ab", &"ab".repeat(31), &"ab".repeat(33), &"zz".repeat(32), &format!("{}\u{1b}", "a".repeat(63))]
+        {
+            assert!(!valid_blob_id(bad), "{bad:?}");
+        }
+        assert_eq!(immutable_uri(Path::new("/a b/c?d#e%f/s.sqlite")), "file:/a%20b/c%3Fd%23e%25f/s.sqlite?immutable=1");
     }
 
     #[test]
