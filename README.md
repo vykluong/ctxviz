@@ -233,7 +233,7 @@ Keys:
 
 The explorer stays between 24 columns and 80% of the width. The width you set with `[` and `]` is remembered in `tui.json` in the [state dir](#files-ctxviz-writes) for the next run, and `--split` overrides it.
 
-Without `--chat`, `--cwd`, or `--latest` the TUI follows the session in `current.json`, which the status line writes, and switches when the status line moves to another session. When that session is gone it picks the newest session of the same workspace, never one of another project. Before the status line has run at all, it shows the most recently written session anywhere. Any of the three flags pins the session instead.
+Without `--chat`, `--cwd`, or `--latest` the TUI follows the session in `current.json`, which the status line writes, and switches when the status line moves to another session. When that session is gone it picks the newest session of the same workspace, never one of another project. Before the status line has run at all, it shows the most recently written session anywhere. With `--source` (or `CTXVIZ_SOURCE`) it follows only sessions of that source: when `current.json` records a session of the other source, it shows the newest session of the given source in the recorded workspace, and it does not switch to sessions of the other source. An invalid `CTXVIZ_SOURCE` is an error. Any of the three flags pins the session instead.
 
 ### 4. Kitty: one key to open the explorer next to the agent
 

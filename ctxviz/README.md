@@ -75,8 +75,9 @@ Options:
 
 - `statusline`: render the agent status line from the payload on stdin.
 - `tui`: interactive explorer and timeline for a session (`--split <percent>`,
-  `--timeline-rows <rows>`, `--theme`/`--theme-file`). Without a selector it
-  follows `current.json`.
+  `--timeline-rows <rows>`, `--theme`/`--theme-file`). Without `--chat`,
+  `--cwd`, or `--latest` it follows `current.json`, only sessions of
+  `--source` (or `CTXVIZ_SOURCE`) when given.
 - `open`: open the TUI in a Kitty split next to the agent window (`--chat`,
   default the store in `current.json`; `--focus`; `--theme`/`--theme-file`,
   forwarded to the TUI).

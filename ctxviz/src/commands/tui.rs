@@ -1,5 +1,6 @@
 //! `ctxviz tui`: the live side pane. `--chat`/`--cwd`/`--latest` pin a store;
-//! with none of them it follows `<state dir>/current.json`.
+//! with none of them it follows `<state dir>/current.json`, restricted to
+//! `--source` (or `CTXVIZ_SOURCE`) when given.
 
 use super::{StoreArgs, ThemeArgs};
 
@@ -24,8 +25,15 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     crate::session::sweep_stale_tmp_files();
     args.theme.init_with_probe(&probe_background);
     let s = &args.store;
-    let pinned = if s.chat.is_some() || s.cwd.is_some() || s.latest { Some(s.resolve()?) } else { None };
+    // Pinned, `resolve` applies the source filter once. Unpinned, the
+    // follower applies it to every session it considers.
+    let (pinned, source) = if s.chat.is_some() || s.cwd.is_some() || s.latest {
+        (Some(s.resolve()?), None)
+    } else {
+        (None, s.source_kind()?)
+    };
     let opts = crate::tui::TuiOptions {
+        source,
         split_pct: args.split,
         timeline_rows: args.timeline_rows,
         state_path: Some(crate::session::tui_state_path()),

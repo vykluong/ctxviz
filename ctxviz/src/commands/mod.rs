@@ -42,10 +42,7 @@ impl StoreArgs {
             Some(c) => c.clone(),
             None => std::env::current_dir()?,
         };
-        let source = match self.source {
-            Some(s) => Some(s.into()),
-            None => statusline::parse_source_env(std::env::var(statusline::SOURCE_ENV).ok().as_deref())?,
-        };
+        let source = self.source_kind()?;
         select_session(&Selection {
             chat: self.chat.as_deref(),
             cwd: &cwd,
@@ -53,6 +50,15 @@ impl StoreArgs {
             source,
             source_is_flag: self.source.is_some(),
         })
+    }
+
+    /// The source filter: `--source`, else `CTXVIZ_SOURCE` (an invalid value
+    /// is an error), else `None` (both sources).
+    pub fn source_kind(&self) -> anyhow::Result<Option<SourceKind>> {
+        match self.source {
+            Some(s) => Ok(Some(s.into())),
+            None => statusline::parse_source_env(std::env::var(statusline::SOURCE_ENV).ok().as_deref()),
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! Change detection thread: every 250 ms compare the store's write stamp;
 //! on change probe `latestRootBlobId` and rebuild the Snapshot only when it
-//! moved. Unpinned (no `--chat`), it also follows `current.json` once a second.
+//! moved. Unpinned (no `--chat`), it also follows `current.json` once a second
+//! (only sessions of the `--source` filter, when given).
 
 use crate::model::snapshot::{Snapshot, SnapshotOptions};
 use crate::session::CurrentSession;
@@ -27,53 +28,72 @@ pub enum WatchEvent {
 /// gone, the newest session of the workspace `current.json` records (none
 /// when it records no workspace), never one of another project. Without a
 /// `current.json` (the status line has not run yet), the most recently
-/// written session of any source and workspace. `CTXVIZ_SOURCE` narrows both.
+/// written session of any source and workspace. `CTXVIZ_SOURCE` narrows both;
+/// an invalid value means no store.
 pub fn followed_store() -> Option<PathBuf> {
     try_followed_store().ok()
 }
 
-/// [`followed_store`], with the reason when there is none.
+/// [`followed_store`], with the reason when there is none (an invalid
+/// `CTXVIZ_SOURCE` is one).
 pub fn try_followed_store() -> Result<PathBuf, String> {
     let source = crate::commands::statusline::parse_source_env(
         std::env::var(crate::commands::statusline::SOURCE_ENV).ok().as_deref(),
     )
-    .ok()
-    .flatten();
+    .map_err(|e| format!("{e:#}"))?;
+    try_followed_store_for(source)
+}
+
+/// [`try_followed_store`] for an explicit source filter (`tui --source`).
+/// A `current.json` session of another source is treated like a gone one:
+/// the newest session of `source` in its workspace.
+pub fn try_followed_store_for(source: Option<SourceKind>) -> Result<PathBuf, String> {
     let select = |cwd: &Path, latest: bool| {
         let sel = crate::commands::Selection { chat: None, cwd, latest, source, source_is_flag: false };
         crate::commands::select_session(&sel).map_err(|e| format!("{e:#}"))
     };
     if let Some(cur) = CurrentSession::read() {
-        let grok_db = || {
-            let dir = cur.grok_dir.clone().or_else(|| grok::try_grok_dir().ok())?;
-            grok::session_db_in(&dir, &cur.session_id)
+        let id = crate::text::sanitize_single_line(&cur.session_id);
+        let why = if follows(&cur, source) {
+            let grok_db = || {
+                let dir = cur.grok_dir.clone().or_else(|| grok::try_grok_dir().ok())?;
+                grok::session_db_in(&dir, &cur.session_id)
+            };
+            let found = match cur.store.clone().filter(|p| p.is_file()) {
+                Some(p) => Some(p),
+                None if cur.source_kind() == Some(SourceKind::Grok) => grok_db(),
+                None => None,
+            };
+            if let Some(p) = found {
+                return Ok(p);
+            }
+            format!("the session in current.json ({id}) is gone")
+        } else {
+            let want = source.map_or("", SourceKind::as_str);
+            format!("the session in current.json ({id}) is not a {want} session")
         };
-        let found = match cur.store.clone().filter(|p| p.is_file()) {
-            Some(p) => Some(p),
-            None if cur.source_kind() == Some(SourceKind::Grok) => grok_db(),
-            None => None,
-        };
-        if let Some(p) = found {
-            return Ok(p);
-        }
-        let gone =
-            format!("the session in current.json ({}) is gone", crate::text::sanitize_single_line(&cur.session_id));
         return match cur.cwd.as_deref() {
-            Some(cwd) => select(cwd, false).map_err(|e| format!("{gone}: {e}")),
-            None => Err(format!("{gone}, and current.json records no workspace to pick another session from")),
+            Some(cwd) => select(cwd, false).map_err(|e| format!("{why}: {e}")),
+            None => Err(format!("{why}, and current.json records no workspace to pick another session from")),
         };
     }
     select(&std::env::current_dir().unwrap_or_default(), true).map_err(|e| format!("no session found: {e}"))
 }
 
-/// Spawn the watcher. `Some(store)` pins it; `None` follows `current.json`.
-/// The first Snapshot is sent immediately. The thread exits when the
-/// receiver is dropped.
-pub fn spawn(pinned: Option<PathBuf>) -> Receiver<WatchEvent> {
+/// Whether an unpinned TUI restricted to `source` follows `cur`.
+fn follows(cur: &CurrentSession, source: Option<SourceKind>) -> bool {
+    source.is_none_or(|s| cur.source_kind() == Some(s))
+}
+
+/// Spawn the watcher. `Some(store)` pins it; `None` follows `current.json`,
+/// only sessions of `source` when given (ignored when pinned). The first
+/// Snapshot is sent immediately. The thread exits when the receiver is
+/// dropped.
+pub fn spawn(pinned: Option<PathBuf>, source: Option<SourceKind>) -> Receiver<WatchEvent> {
     let (tx, rx) = channel();
     std::thread::Builder::new()
         .name("ctxviz-watch".into())
-        .spawn(move || run(pinned, tx))
+        .spawn(move || run(pinned, source, tx))
         .expect("spawning watch thread");
     rx
 }
@@ -124,11 +144,11 @@ impl Watched {
     }
 }
 
-fn run(pinned: Option<PathBuf>, tx: Sender<WatchEvent>) {
+fn run(pinned: Option<PathBuf>, source: Option<SourceKind>, tx: Sender<WatchEvent>) {
     let follow = pinned.is_none();
     let first = match pinned {
         Some(p) => Ok(p),
-        None => try_followed_store(),
+        None => try_followed_store_for(source),
     };
     let mut cur = match first {
         Ok(p) => Some(Watched::new(p)),
@@ -143,7 +163,8 @@ fn run(pinned: Option<PathBuf>, tx: Sender<WatchEvent>) {
     loop {
         if follow && last_follow.elapsed() >= FOLLOW_POLL {
             last_follow = Instant::now();
-            if let Some(p) = CurrentSession::read().and_then(|c| c.store).filter(|p| p.is_file()) {
+            let recorded = CurrentSession::read().filter(|c| follows(c, source));
+            if let Some(p) = recorded.and_then(|c| c.store).filter(|p| p.is_file()) {
                 if cur.as_ref().map(|w| &w.path) != Some(&p) {
                     if tx.send(WatchEvent::Switched(p.clone())).is_err() {
                         return;
