@@ -22,6 +22,8 @@
 //! compaction is an entry with zero calls whose id is in `grok-compactions`.
 //! Turns are ordered by end time (file order otherwise), never by number,
 //! and a match is accepted only when it is exact (see [`align_turns`]).
+//! Model calls after the last recorded turn (a turn still running) become
+//! one provisional checkpoint, [`Checkpoint::in_progress`].
 //! Anything else shows the collapsed root series, which is honest if coarse.
 //!
 //! The raw Grok cache is kept under [`session::MAX_STATE_BYTES`] (see
@@ -66,6 +68,14 @@ pub struct Checkpoint {
     /// When the turn ended, in milliseconds since the epoch (Grok).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at_ms: Option<u64>,
+    /// Provisional point of a Grok turn that is still running: the model
+    /// calls written after the last turn in `usage.json`, shown as their
+    /// latest root. It has no turn number or end time, and it is replaced by
+    /// the turn's own checkpoint once the turn is recorded. Only ever set on
+    /// the last checkpoint of a [`Timeline::view`], never in a cache, and
+    /// left out of JSON when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_progress: bool,
 }
 
 impl Checkpoint {
@@ -416,6 +426,7 @@ impl Timeline {
             compaction: false,
             turn: None,
             ended_at_ms: None,
+            in_progress: false,
         };
         if let Some(prev) = self.checkpoints.last() {
             cp.compaction = cp.category(SUMMARY_CATEGORY) > prev.category(SUMMARY_CATEGORY)
@@ -497,12 +508,26 @@ fn grok_segments(raw: &[Checkpoint]) -> Vec<Checkpoint> {
 /// call 29462 + 296 = 29758, two calls 59787 + 145 = 29914 + 30018). A turn
 /// without calls that is not a compaction takes none. The first segment can
 /// never be flagged (there is no earlier root to drop from), so a compaction
-/// turn there is taken on the turn's word. The match is accepted only when
-/// every segment is used, except at most one trailing segment (a turn still
-/// running, not yet in `usage.json`), which is kept as it is. `None`
-/// otherwise: equal usage across two calls (merged segments, which also
-/// break the sums when the counts happen to cancel out), a truncated
-/// `usage.json`, or anything else that would shift turns against roots.
+/// turn there is taken on the turn's word.
+///
+/// Segments left over after the last turn belong to a turn that is still
+/// running: its `usage.json` entry is written when it ends, its roots as it
+/// goes. They become one provisional checkpoint, the newest of them, marked
+/// [`Checkpoint::in_progress`], after the exactly matched turns:
+///
+/// - one leftover segment is always taken (also a compaction whose entry
+///   has not landed, which keeps its flag);
+/// - two or more are taken only when none is a compaction and at least one
+///   turn was matched before them. Every matched turn passed the exact
+///   token check, which is the evidence that `usage.json` is in step with
+///   the roots up to there; with no matched turn there is none, and a
+///   compaction among several leftovers is not what one running turn
+///   writes.
+///
+/// `None` otherwise, and whenever a turn does not match: equal usage across
+/// two calls (merged segments, which also break the sums when the counts
+/// happen to cancel out), a truncated `usage.json`, or anything else that
+/// would shift turns against roots.
 fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<String>) -> Option<Vec<Checkpoint>> {
     let mut out = Vec::with_capacity(turns.len() + 1);
     let mut i = 0usize;
@@ -533,11 +558,13 @@ fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<S
         });
         i += take;
     }
-    match &segs[i..] {
-        [] => {}
-        [running] => out.push(running.clone()),
+    let running = match &segs[i..] {
+        [] => None,
+        [only] => Some(only),
+        rest if !out.is_empty() && rest.iter().all(|s| !s.compaction) => rest.last(),
         _ => return None,
-    }
+    };
+    out.extend(running.map(|s| Checkpoint { in_progress: true, ..s.clone() }));
     Some(out)
 }
 
@@ -569,7 +596,8 @@ fn turns_only(turns: &[UsageTurn], compactions: &HashSet<String>) -> Vec<Checkpo
 /// The Grok view of a raw timeline. Roots give the sizes and categories
 /// when they line up exactly with `usage.json` (see [`align_turns`]); then
 /// each checkpoint is a turn, oldest first, with its end time, and
-/// compaction turns are flagged. When they do not line up, when
+/// compaction turns are flagged, followed by one [`Checkpoint::in_progress`]
+/// point when a turn is still running. When they do not line up, when
 /// `usage.json` is missing, malformed, or not [`grok::UsageTurns::complete`],
 /// or when the cache was [`Timeline::trimmed`], the collapsed root series is
 /// shown with compactions from message-count drops. With no root usage at
@@ -639,5 +667,58 @@ mod tests {
         // Control: sums that fit and agree are matched.
         let got = align_turns(&[seg(5), seg(1)], &[turn(1, 4, 2, 2)], &none).unwrap();
         assert_eq!(got.iter().map(|c| (c.turn, c.used_tokens)).collect::<Vec<_>>(), vec![(Some(1), 1)]);
+    }
+
+    /// (turn, used tokens, compaction, in progress) of each checkpoint.
+    fn points(cps: &[Checkpoint]) -> Vec<(Option<u64>, u64, bool, bool)> {
+        cps.iter().map(|c| (c.turn, c.used_tokens, c.compaction, c.in_progress)).collect()
+    }
+
+    #[test]
+    fn leftover_segments_become_one_in_progress_point() {
+        let none = HashSet::new();
+        let drop = |used| Checkpoint { compaction: true, ..seg(used) };
+        let turns = [turn(1, 90, 10, 1), turn(2, 250, 20, 2)];
+        let done = [seg(100), seg(130), seg(140)];
+        let with = |extra: &[Checkpoint]| [&done[..], extra].concat();
+        let matched = vec![(Some(1), 100, false, false), (Some(2), 140, false, false)];
+
+        // Nothing left over: no provisional point.
+        assert_eq!(points(&align_turns(&done, &turns, &none).unwrap()), matched);
+        // One, two, or five calls into the next turn: always one point, the
+        // newest call, after the same exactly matched turns.
+        for extra in [&[seg(150)][..], &[seg(150), seg(160)], &[seg(150), seg(160), seg(170), seg(180), seg(190)]] {
+            let got = align_turns(&with(extra), &turns, &none).unwrap();
+            let last = extra.last().unwrap().used_tokens;
+            assert_eq!(points(&got), [&matched[..], &[(None, last, false, true)]].concat());
+            assert_eq!(got.last().unwrap().ended_at_ms, None);
+        }
+        // A lone leftover compaction (its entry has not landed) keeps its flag.
+        let got = align_turns(&with(&[drop(140)]), &turns, &none).unwrap();
+        assert_eq!(points(&got).last(), Some(&(None, 140, true, true)));
+        // A compaction among several leftovers is not one running turn.
+        assert_eq!(align_turns(&with(&[drop(140), seg(150)]), &turns, &none), None);
+        assert_eq!(align_turns(&with(&[seg(150), drop(150)]), &turns, &none), None);
+        // Several leftovers with no matched turn before them: no evidence
+        // that usage.json is in step, so no match. One is still taken.
+        assert_eq!(align_turns(&[seg(100), seg(130)], &[], &none), None);
+        assert_eq!(points(&align_turns(&[seg(100)], &[], &none).unwrap()), vec![(None, 100, false, true)]);
+        // A turn that does not match is still no match, leftovers or not.
+        assert_eq!(align_turns(&with(&[seg(150), seg(160)]), &[turn(1, 90, 10, 1), turn(2, 250, 21, 2)], &none), None);
+        // Turns that need more segments than there are: no match.
+        assert_eq!(align_turns(&done[..2], &turns, &none), None);
+    }
+
+    #[test]
+    fn in_progress_is_left_out_of_json_unless_set() {
+        let json = serde_json::to_string(&seg(1)).unwrap();
+        assert!(!json.contains("in_progress"), "{json}");
+        let running = Checkpoint { in_progress: true, ..seg(1) };
+        let json = serde_json::to_string(&running).unwrap();
+        assert!(json.contains(r#""in_progress":true"#), "{json}");
+        assert_eq!(serde_json::from_str::<Checkpoint>(&json).unwrap(), running);
+        // A cache written before the field existed still loads.
+        let old = r#"{"rowid":1,"root_id":"r","message_count":2,"used_tokens":3,"max_tokens":4,"categories":[],"compaction":false}"#;
+        assert!(!serde_json::from_str::<Checkpoint>(old).unwrap().in_progress);
     }
 }
