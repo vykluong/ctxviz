@@ -130,6 +130,61 @@ pub fn is_session_db(path: &Path) -> bool {
     path.file_name().is_some_and(|n| n == SESSION_DB)
 }
 
+/// File name of the session sidecar that records the workspace.
+pub const META_JSON: &str = "meta.json";
+
+/// `meta.json` files larger than this are ignored (a real one is under 1 KiB).
+pub const MAX_META_JSON_BYTES: u64 = 64 * 1024;
+
+/// At most this many `workspacePaths` entries are kept.
+const MAX_WORKSPACE_PATHS: usize = 16;
+
+/// What selection uses from a session's `meta.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionMeta {
+    /// `updatedAtMs`: when Grok last updated the session.
+    pub updated_at_ms: Option<u64>,
+    /// `workspacePaths`: the session's workspace dirs, as recorded.
+    pub workspace_paths: Vec<PathBuf>,
+}
+
+/// Read `<session dir>/meta.json`, treating it as untrusted: a missing,
+/// non-regular, oversized, or unparsable file gives `None`; a field of the
+/// wrong type is left out; a workspace path that is empty, relative, or holds
+/// a control character is dropped, and at most [`MAX_WORKSPACE_PATHS`] are
+/// kept. An `updatedAtMs` more than a day in the future is dropped, so a
+/// bogus stamp cannot pin a session to the top of the ranking.
+pub fn read_session_meta(session_dir: &Path) -> Option<SessionMeta> {
+    use std::io::Read;
+    let path = session_dir.join(META_JSON);
+    // Checked before the open, so a FIFO cannot block it.
+    let md = std::fs::metadata(&path).ok()?;
+    if !md.is_file() || md.len() > MAX_META_JSON_BYTES {
+        return None;
+    }
+    let f = std::fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_META_JSON_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_META_JSON_BYTES {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
+    let updated_at_ms = v.get("updatedAtMs").and_then(|t| t.as_u64()).filter(|&t| t <= now_ms + 86_400_000);
+    let workspace_paths = v
+        .get("workspacePaths")
+        .and_then(|p| p.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .take(MAX_WORKSPACE_PATHS)
+        .collect();
+    Some(SessionMeta { updated_at_ms, workspace_paths })
+}
+
 /// The `agentHost:sessionManifest` JSON. Unknown keys are ignored.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -454,6 +509,37 @@ mod tests {
             assert!(!valid_blob_id(bad), "{bad:?}");
         }
         assert_eq!(immutable_uri(Path::new("/a b/c?d#e%f/s.sqlite")), "file:/a%20b/c%3Fd%23e%25f/s.sqlite?immutable=1");
+    }
+
+    #[test]
+    fn session_meta_is_read_defensively() {
+        let root = crate::test_support::TempDir::new("grok-session-meta");
+        let dir = root.path();
+        let read = |s: &str| {
+            std::fs::write(dir.join(META_JSON), s).unwrap();
+            read_session_meta(dir)
+        };
+        assert_eq!(read_session_meta(dir), None);
+        let m =
+            read(r#"{"updatedAtMs":1796268628673,"workspacePaths":["/w/a","rel","","/w/\u001b[31m","/w/b"]}"#).unwrap();
+        assert_eq!(m.updated_at_ms, Some(1796268628673));
+        assert_eq!(m.workspace_paths, vec![PathBuf::from("/w/a"), PathBuf::from("/w/b")]);
+        // Wrong types are left out; non-objects and garbage give defaults or None.
+        let m = read(r#"{"updatedAtMs":-1,"workspacePaths":{"0":"/w"}}"#).unwrap();
+        assert_eq!(m, SessionMeta::default());
+        assert_eq!(read("[]").unwrap(), SessionMeta::default());
+        assert_eq!(read("{"), None);
+        // A stamp far in the future is dropped; the path list is capped.
+        let paths: Vec<String> = (0..100).map(|i| format!("/w/{i}")).collect();
+        let m = read(&serde_json::json!({"updatedAtMs": u64::MAX, "workspacePaths": paths}).to_string()).unwrap();
+        assert_eq!((m.updated_at_ms, m.workspace_paths.len()), (None, MAX_WORKSPACE_PATHS));
+        // Oversized: ignored even though it is valid JSON.
+        let big = format!(r#"{{"workspacePaths":["/w"],"pad":"{}"}}"#, "x".repeat(MAX_META_JSON_BYTES as usize));
+        assert_eq!(read(&big), None);
+        // A dir named meta.json is not read.
+        std::fs::remove_file(dir.join(META_JSON)).unwrap();
+        std::fs::create_dir(dir.join(META_JSON)).unwrap();
+        assert_eq!(read_session_meta(dir), None);
     }
 
     #[test]
