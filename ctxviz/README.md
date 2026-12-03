@@ -167,8 +167,9 @@ stores: `ctxviz
 snapshot --json` must equal its `--json` output except for the extra
 `timeline` key, and `ctxviz watch --json` mirrors `context_usage.py --watch
 --json`. `scripts/golden-diff.sh [store.db|agentId|--latest]` runs that
-comparison (default: the fixture) and exits non-zero on a diff. With
-`--latest`, set `CTXVIZ_SOURCE=cursor` so a newer Grok session is not picked.
+comparison (default: the fixture) and exits non-zero on a diff. It passes
+`--source cursor`, so `--latest` picks the newest Cursor chat, never a Grok
+session.
 
 ## Verification
 

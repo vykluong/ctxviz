@@ -504,7 +504,7 @@ For a Cursor store, the store report shows the meta keys, blob counts, whether t
 cd ctxviz
 cargo build --release          # ./target/release/ctxviz
 cargo test                     # unit tests plus the fixture golden test
-CTXVIZ_SOURCE=cursor scripts/golden-diff.sh --latest   # compare against the Python reference on a live Cursor chat
+scripts/golden-diff.sh --latest   # compare against the Python reference on a live Cursor chat
 ```
 
 `scripts/context_usage.py` at the repo root is the Python reference implementation for Cursor stores and the oracle for the golden test: `ctxviz snapshot --json` on a Cursor store must match its `--json` output except for the extra `timeline` key. See [`ctxviz/README.md`](ctxviz/README.md) for the crate layout, fixtures, and verification steps, [`docs/grok-store-format.md`](docs/grok-store-format.md) for the Grok session store, and [`docs/store-format.md`](docs/store-format.md) for the Cursor chat store.
