@@ -18,7 +18,7 @@ Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is depreca
 - `--source cursor|grok` and `CTXVIZ_SOURCE` limit session selection to one source and set the status line's source.
 - `--chat` accepts a Grok session id, a Grok session dir, or a path to `session.sqlite`, in addition to Cursor agent ids and `store.db` paths.
 - The Grok timeline shows one checkpoint per turn, with its turn number and end time from `usage.json`, and marks the turns listed in `grok-compactions` as compactions.
-- `ctxviz doctor` has a Grok section: `CTXVIZ_GROK_DIR` and `GROK_HOME`, the Grok home, the `[ui.status_line]` in its `config.toml` (with the section to add when it is missing), the sessions dir, and the source recorded in `current.json`. When only Grok is set up, missing Cursor pieces are `INFO:` instead of `WARN:`.
+- `ctxviz doctor` has a Grok section: `CTXVIZ_GROK_DIR` and `GROK_HOME`, the Grok home, the `[ui.status_line]` in its `config.toml` (with the section to add when it is missing), the sessions dir `<grok home>/agent-host/sessions` with its session count and newest write, and the source recorded in `current.json`. When only Grok is set up, missing Cursor pieces are `INFO:` instead of `WARN:`.
 - `current.json` records `source` and `grok_dir` for a Grok session. Files written for Cursor sessions are unchanged.
 - `ctxviz open` forwards `CTXVIZ_GROK_DIR` to the Kitty split when the Grok home was set explicitly.
 
