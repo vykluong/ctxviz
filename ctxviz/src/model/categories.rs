@@ -26,13 +26,16 @@ pub const CATEGORIES: [CategoryDef; 8] = [
 pub const UNKNOWN_COLOR256: u8 = 250;
 
 /// User-info sections attributed to a category instead of the conversation
-/// (desktop table M0h): (xml tag, category id).
-pub const SECTION_TAGS: [(&str, &str); 5] = [
+/// (desktop table M0h, plus `dynamic_tools`): (xml tag, category id).
+/// Grok Build wraps the MCP namespaces in `<dynamic_tools>` where Cursor uses
+/// `<dynamic_tool_catalog>`; its breakdown counts them under MCP as well.
+pub const SECTION_TAGS: [(&str, &str); 6] = [
     ("rules", "rules"),
     ("agent_skills", "skills"),
     ("available_subagent_models", "subagents"),
     ("available_subagent_types", "subagents"),
     ("dynamic_tool_catalog", "mcp"),
+    ("dynamic_tools", "mcp"),
 ];
 
 pub fn category(id: &str) -> Option<&'static CategoryDef> {

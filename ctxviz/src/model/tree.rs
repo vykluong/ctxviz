@@ -724,6 +724,23 @@ mod tests {
         TempStore { store: Some(Store::open(&path).unwrap()), _dir: dir }
     }
 
+    #[test]
+    fn grok_dynamic_tools_go_to_mcp_not_the_conversation() {
+        let ctx = "<user_info>u</user_info>\n<dynamic_tools>\nintro\n<dynamic_tool_namespaces>\n\
+                   <namespace name=\"docs\" tools=\"a\" />\n<namespace name=\"cursor\" tools=\"b, c\" />\n\
+                   </dynamic_tool_namespaces>\noutro\n</dynamic_tools>";
+        let blobs = [("u", json!({"role": "user", "content": ctx}))];
+        let store = temp_store("dynamic-tools", &blobs);
+        let tree = build_tree(&store, &["u".into()], &[]).unwrap();
+        let mcp: Vec<_> = tree.nodes.iter().filter(|n| n.category_id == "mcp" && n.kind == "item").collect();
+        let labels: Vec<_> = mcp.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, ["docs", "cursor", "(section text)"]);
+        let whole = ctx.find("<dynamic_tools>").map(|i| chars(&ctx[i..])).unwrap();
+        assert_eq!(mcp.iter().map(|n| n.character_count).sum::<u64>(), whole);
+        let conv = tree.nodes.iter().find(|n| n.category_id == "conversation" && n.kind == "message").unwrap();
+        assert_eq!(conv.text.as_deref(), Some("<user_info>u</user_info>\n"));
+    }
+
     const OSC52: &str = "\x1b]52;c;QUJD\x07";
     const DCS: &str = "\x1bP@kitty-cmd{\"cmd\":\"launch\"}\x1b\\";
     const CSI8: &str = "\u{9b}31m";
