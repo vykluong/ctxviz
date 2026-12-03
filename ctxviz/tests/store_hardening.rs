@@ -501,6 +501,12 @@ fn statusline_follows_relocated_cursor_dir() {
         let current = CurrentSession::read_from(&cursor_dir.join("ctxviz/current.json")).expect("current.json");
         assert_eq!(current.store.as_deref(), Some(store_dir.join("store.db").as_path()));
         assert!(!home.join(".cursor").exists(), "{var}: created ~/.cursor");
+        // A Cursor session is written once: with ~/.cursor on disk, it still
+        // gets no second current.json there.
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        let (code, _, stderr) = run_statusline(&payload, &[("HOME", Some(&home)), (var, Some(&env_value))]);
+        assert_eq!(code, Some(0), "{var}: stderr: {stderr}");
+        assert!(!home.join(".cursor/ctxviz").exists(), "{var}: mirrored a Cursor session");
     }
 }
 

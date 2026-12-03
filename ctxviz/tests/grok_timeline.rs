@@ -97,14 +97,126 @@ fn a_running_turn_keeps_its_roots_after_the_last_recorded_turn() {
         series(&v),
         vec![(Some(1), 1000, false), (Some(2), 1800, false), (Some(3), 1800, true), (None, 1200, false)]
     );
+    // Only the leftover point is provisional.
+    assert_eq!(v.checkpoints.iter().map(|c| c.in_progress).collect::<Vec<_>>(), vec![false, false, false, true]);
 
-    // Two segments past the last recorded turn: not provably a running turn
-    // (it could be a shift), so the root series.
+    // Two segments past the last recorded turn, one of them a compaction:
+    // not what one running turn writes (it could be a shift), so the root
+    // series.
     let home = TempDir::new("grok-tl-running-two");
     let b = grok_turns_session(&home);
     turns.retain(|t| t.number <= 2);
     b.usage_json(&turns).compactions(&[]);
-    assert_eq!(series(&view(&b.finish())), SEGMENTS);
+    let v = view(&b.finish());
+    assert_eq!(series(&v), SEGMENTS);
+    assert!(v.checkpoints.iter().all(|c| !c.in_progress));
+}
+
+/// Turn 1 (one call) and turn 2 (two calls), then the roots of a third turn
+/// that has made `calls` model calls so far: several roots per call.
+fn running_turn_roots(calls: usize) -> Vec<(usize, u64)> {
+    let mut roots = vec![(2, 1000), (3, 1000), (4, 1500), (5, 1500), (6, 1800), (7, 1800)];
+    for k in 0..calls {
+        let used = 2000 + 300 * k as u64;
+        roots.extend([(8 + 2 * k, used), (9 + 2 * k, used)]);
+    }
+    roots
+}
+
+const TWO_TURNS: [Spec; 2] = [(1, 1, 1, 1, 1000), (2, 2, 2, 2, 3300)];
+
+#[test]
+fn a_running_turn_with_several_calls_is_one_provisional_point() {
+    let cats = [("system_prompt", "System prompt", 600)];
+    for calls in [2usize, 3, 6] {
+        let home = TempDir::new("grok-tl-running-calls");
+        let roots = running_turn_roots(calls);
+        let b = common::grok_roots_session(&home, &roots, &cats);
+        write_usage(&b, &TWO_TURNS, Some(2));
+        b.compactions(&[]);
+        let v = view(&b.finish());
+        // The completed turns stay exactly aligned; the running turn is one
+        // point at its newest call, not one point per call for the session.
+        let newest = roots.last().unwrap();
+        assert_eq!(
+            series(&v),
+            vec![(Some(1), 1000, false), (Some(2), 1800, false), (None, newest.1, false)],
+            "{calls} calls"
+        );
+        let running = v.checkpoints.last().unwrap();
+        assert!(running.in_progress && running.ended_at_ms.is_none());
+        assert_eq!((running.message_count, running.categories.len()), (newest.0, 1));
+        assert!(v.checkpoints[..2].iter().all(|c| !c.in_progress && c.ended_at_ms.is_some()));
+        assert!(v.derived);
+    }
+
+    // The turn ends: its entry lands and the point becomes turn 3.
+    let home = TempDir::new("grok-tl-running-landed");
+    let b = common::grok_roots_session(&home, &running_turn_roots(2), &cats);
+    write_usage(&b, &[TWO_TURNS[0], TWO_TURNS[1], (3, 3, 3, 2, 4300)], Some(3));
+    b.compactions(&[]);
+    let v = view(&b.finish());
+    assert_eq!(series(&v), vec![(Some(1), 1000, false), (Some(2), 1800, false), (Some(3), 2300, false)]);
+    assert!(v.checkpoints.iter().all(|c| !c.in_progress));
+}
+
+#[test]
+fn a_running_turn_does_not_hide_a_real_mismatch() {
+    let per_call = |roots: &[(usize, u64)]| -> Vec<(Option<u64>, u64, bool)> {
+        let mut out: Vec<(Option<u64>, u64, bool)> = Vec::new();
+        for &(_, used) in roots {
+            if out.last().is_none_or(|l| l.1 != used) {
+                out.push((None, used, false));
+            }
+        }
+        out
+    };
+    let roots = running_turn_roots(2);
+    // (usage.json turns, turn count): each must fall back to one point per call.
+    let cases: [(&[Spec], Option<usize>); 4] = [
+        // Turn 2's tokens do not equal its two calls.
+        (&[(1, 1, 1, 1, 1000), (2, 2, 2, 2, 3301)], Some(2)),
+        // Turn 2 claims one call of 1800: the next call's root holds 1500.
+        (&[(1, 1, 1, 1, 1000), (2, 2, 2, 1, 1800)], Some(2)),
+        // The session says three turns, the list has two: incomplete.
+        (&TWO_TURNS, Some(3)),
+        // No turn at all: several leftovers with nothing matched before them.
+        (&[], Some(0)),
+    ];
+    for (k, (spec, count)) in cases.into_iter().enumerate() {
+        let home = TempDir::new("grok-tl-running-mismatch");
+        let b = common::grok_roots_session(&home, &roots, &[]);
+        write_usage(&b, spec, count);
+        b.compactions(&[]);
+        let v = view(&b.finish());
+        assert_eq!(series(&v), per_call(&roots), "case {k}");
+        assert!(v.checkpoints.iter().all(|c| !c.in_progress), "case {k}");
+    }
+    // No usage.json: the per-call series, as before.
+    let home = TempDir::new("grok-tl-running-no-usage");
+    let b = common::grok_roots_session(&home, &roots, &[]);
+    let v = view(&b.finish());
+    assert_eq!(series(&v), per_call(&roots));
+    assert!(v.checkpoints.iter().all(|c| !c.in_progress));
+}
+
+#[test]
+fn snapshot_json_marks_only_the_provisional_point() {
+    let root = TempDir::new("grok-tl-running-json");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let b = common::grok_roots_session(&root.join("grok"), &running_turn_roots(2), &[]);
+    write_usage(&b, &TWO_TURNS, Some(2));
+    b.compactions(&[]);
+    b.finish();
+    let out = run(&root, &["snapshot", "--json", "--chat", st::SESSION_ID], None);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let cps = v["timeline"]["checkpoints"].as_array().unwrap();
+    assert_eq!(cps.len(), 3, "{cps:?}");
+    assert!(cps[0].get("in_progress").is_none() && cps[1].get("in_progress").is_none(), "{cps:?}");
+    assert_eq!(cps[2]["in_progress"], serde_json::json!(true));
+    assert!(cps[2].get("turn").is_none() && cps[2].get("ended_at_ms").is_none(), "{cps:?}");
+    assert_eq!((cps[1]["turn"].as_u64(), cps[2]["used_tokens"].as_u64()), (Some(2), Some(2300)));
 }
 
 #[test]
@@ -583,6 +695,57 @@ fn a_grok_only_home_keeps_state_in_the_grok_home() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(explicit.join(format!("{}.json", st::SESSION_ID)).is_file());
     assert!(!state.exists() && !home.join(".cursor").exists());
+}
+
+#[test]
+fn a_grok_status_line_with_xdg_mirrors_current_json() {
+    // The status line's environment has an XDG_CONFIG_HOME with a cursor dir,
+    // so its state dir is under it. A reader without the variable cannot know
+    // that dir, so current.json is also written where that reader looks.
+    let root = TempDir::new("grok-tl-xdg-mirror");
+    let home = root.join("home");
+    let b = grok_turns_session(&home.join(".grok"));
+    b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
+    b.finish();
+    let xdg = root.join("xdg");
+    std::fs::create_dir_all(xdg.join("cursor")).unwrap();
+    let out = run_with(&root, &[("XDG_CONFIG_HOME", &xdg)], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let state = xdg.join("cursor/ctxviz");
+    let mirror = home.join(".grok/ctxviz");
+    let written = std::fs::read(state.join("current.json")).unwrap();
+    assert_eq!(std::fs::read(mirror.join("current.json")).unwrap(), written);
+    // Only current.json is mirrored, with the usual modes; ~/.cursor is not created.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&mirror), mode(&mirror.join("current.json"))), (0o700, 0o600));
+    assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 1);
+    assert!(state.join(format!("{}.json", st::SESSION_ID)).is_file());
+    assert!(!home.join(".cursor").exists(), "created ~/.cursor");
+
+    // A reader without XDG_CONFIG_HOME (a Kitty-launched `open`) finds the
+    // session; so does one that has it.
+    for envs in [&[][..], &[("XDG_CONFIG_HOME", xdg.as_path())][..]] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ctxviz"));
+        cmd.arg("open").env("HOME", &home).env("KITTY_LISTEN_ON", "unix:/nonexistent/ctxviz-test.sock");
+        for k in DIR_VARS {
+            cmd.env_remove(k);
+        }
+        cmd.env_remove("KITTY_WINDOW_ID").envs(envs.iter().copied());
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Past current.json: the failure is the fake Kitty socket.
+        assert!(!stderr.contains("no current session"), "{stderr}");
+        assert!(stderr.contains("kitten") || stderr.contains("Kitty") || stderr.contains("kitty"), "{stderr}");
+    }
+
+    // With ~/.cursor on disk the mirror goes there instead.
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    std::fs::remove_dir_all(&mirror).unwrap();
+    let out = run_with(&root, &[("XDG_CONFIG_HOME", &xdg)], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(home.join(".cursor/ctxviz/current.json").is_file());
+    assert!(!mirror.exists());
 }
 
 #[test]

@@ -123,7 +123,8 @@ file or session dir is still opened directly.
 
 ## State files
 
-All state lives in one state dir: `$CTXVIZ_STATE_DIR` when set and non-empty,
+All state lives in one state dir (one exception: the second `current.json`
+described below): `$CTXVIZ_STATE_DIR` when set and non-empty,
 else `ctxviz/` in the cursor dir when that dir exists or was set by a
 variable, else `<grok home>/ctxviz` when the Grok home exists, else
 `~/.cursor/ctxviz`. The cursor dir is `$CTXVIZ_CURSOR_DIR`, else
@@ -139,7 +140,15 @@ below. New directories are created with mode 0700 and files with mode 0600.
   file). Used by `open` and the TUI. Written by atomic rename without fsync.
   The status line searches every candidate cursor dir for the session's
   store, so `cursor_dir` can differ from the dir the shell resolves;
-  `doctor` warns when it does.
+  `doctor` warns when it does. Readers (`CurrentSession::read`) take the
+  freshest valid file of the candidate state dirs
+  (`session::candidate_state_dirs`: the resolved dir, `ctxviz/` in every
+  candidate cursor dir, `<grok home>/ctxviz`), because `XDG_CONFIG_HOME`
+  may be set for the reader and not the writer. For the opposite case a
+  Grok session whose state dir is `$XDG_CONFIG_HOME/cursor/ctxviz` is also
+  written to `session::current_mirror_dir` (`~/.cursor/ctxviz` when
+  `~/.cursor` exists, else `<grok home>/ctxviz`). `CTXVIZ_STATE_DIR` turns
+  both off, and `doctor` reports when several candidates hold a file.
 - `<state dir>/tui.json`: TUI layout remembered across runs (the
   explorer width set with `[`/`]`). `--split` overrides it; a missing or
   corrupt file is ignored.

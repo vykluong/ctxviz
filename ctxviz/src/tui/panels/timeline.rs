@@ -12,6 +12,9 @@
 //! place glyphs on its axes, so `axis_marker_cells` mirrors its layout (y-label
 //! width, axis column, braille x mapping) and the axis cells are overwritten
 //! after the chart renders. The overwrite is skipped below `MIN_AXIS_MARK_WIDTH`.
+//!
+//! A provisional checkpoint (`Checkpoint::in_progress`, a Grok turn that is
+//! still running) is marked `▷` in the summary and in the table's `▼` column.
 
 use crate::commands::snapshot::human;
 use crate::model::categories;
@@ -36,6 +39,8 @@ const SIDE_BY_SIDE_MIN_WIDTH: u16 = 60;
 const MIN_AXIS_MARK_WIDTH: u16 = 12;
 /// Compaction glyph used across the panel.
 const COMPACTION: &str = "▼";
+/// Marks a provisional checkpoint: a turn that is still running.
+const RUNNING: &str = "▷";
 /// Selected-row marker in the table.
 const SELECTED: &str = "◀";
 
@@ -158,6 +163,9 @@ fn summary_line(tl: &Timeline, sel: usize, width: u16) -> Line<'static> {
     }
     if c.compaction {
         spans.push(Span::styled(" ▼ compaction", th().fg(Role::Compaction)));
+    }
+    if c.in_progress {
+        spans.push(Span::styled(format!(" {RUNNING} running"), th().fg(Role::Ink2)));
     }
     let ellipsis = || Span::styled(ELLIPSIS, th().fg(Role::Ink2));
     let mut used: usize = spans.iter().map(Span::width).sum();
@@ -340,7 +348,10 @@ fn draw_table(f: &mut Frame, area: Rect, tl: &Timeline, sel: usize, focused: boo
                 Cell::from(c.message_count.to_string()),
                 Cell::from(human(c.used_tokens)),
                 Cell::from(Span::styled(dt, ds)),
-                Cell::from(Span::styled(if c.compaction { COMPACTION } else { "" }, th().fg(Role::Compaction))),
+                Cell::from(Line::from(vec![
+                    Span::styled(if c.compaction { COMPACTION } else { "" }, th().fg(Role::Compaction)),
+                    Span::styled(if c.in_progress { RUNNING } else { "" }, th().fg(Role::Ink2)),
+                ])),
                 Cell::from(Span::styled(if i == sel { SELECTED } else { "" }, th().fg(Role::Accent))),
             ])
         })
@@ -485,6 +496,29 @@ mod tests {
     /// The summary row's text inside the panel borders.
     fn summary_row(s: &[String]) -> String {
         s[1].trim_start_matches('│').trim_end_matches('│').trim_end().to_string()
+    }
+
+    #[test]
+    fn in_progress_checkpoint_is_marked_in_summary_and_table() {
+        let mut app = synthetic_app();
+        let before = render(&app, 100, 12).join("\n");
+        assert!(!before.contains(RUNNING) && !before.contains("running"), "{before}");
+        let tl = app.snapshot.as_mut().unwrap().timeline.as_mut().unwrap();
+        tl.checkpoints.last_mut().unwrap().in_progress = true;
+        // The last checkpoint is selected by default: the summary names it.
+        let s = render(&app, 100, 12);
+        let all = s.join("\n");
+        assert!(summary_row(&s).contains("▷ running"), "{all}");
+        // Its table row carries the mark; the compaction row keeps its own.
+        let row = |n: &str| s.iter().find(|l| l.contains(&format!(" {n} ")) && l.contains("K")).cloned();
+        assert_eq!(all.matches(RUNNING).count(), 2, "{all}");
+        assert!(row("18.0K").is_some_and(|l| l.rfind(RUNNING) > l.rfind("18.0K")), "{all}");
+        assert!(row("12.0K").is_some_and(|l| l.contains(COMPACTION) && !l.contains(RUNNING)), "{all}");
+        // A lone running compaction shows both marks in the two-cell column.
+        let tl = app.snapshot.as_mut().unwrap().timeline.as_mut().unwrap();
+        tl.checkpoints.last_mut().unwrap().compaction = true;
+        let all = render(&app, 100, 12).join("\n");
+        assert!(all.contains("▼▷"), "{all}");
     }
 
     #[test]

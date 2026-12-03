@@ -43,6 +43,20 @@ pub const SECTION_TAGS: [(&str, &str); 6] = [
 /// [`SECTION_TAGS`] entries carved out of Grok sessions only.
 pub const GROK_ONLY_SECTION_TAGS: [&str; 1] = ["dynamic_tools"];
 
+/// Category of a compaction summary, as in Grok's (and Cursor's) breakdown.
+pub const SUMMARY_CATEGORY: &str = "summarized_conversation";
+
+/// How the summary message of a compacted Grok session starts. Grok marks it
+/// with this text, not with a tag: after `/compact` the history is replaced
+/// by one `user` message whose content is a plain string beginning with
+/// exactly these characters (observed with Grok Build 2.0.9, see
+/// `docs/grok-store-format.md`). Matched byte for byte, trailing space
+/// included, by [`crate::model::tree::is_grok_summary`].
+pub const GROK_SUMMARY_PREFIX: &str = "[Previous conversation summary]: ";
+
+/// Label of the summary's node in the Context Explorer.
+pub const GROK_SUMMARY_LABEL: &str = "Compaction summary";
+
 pub fn category(id: &str) -> Option<&'static CategoryDef> {
     CATEGORIES.iter().find(|c| c.id == id)
 }

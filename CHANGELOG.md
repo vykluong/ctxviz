@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- The Context Explorer files a Grok compaction summary under Summarized conversation, as "Compaction summary", matching Grok's own breakdown; it used to show under Conversation. Grok marks the summary by a text prefix, not a tag, so a message is moved only in a Grok session whose breakdown reports summary tokens, and only when it is a `user` message before the first user query whose content is a plain string starting with exactly `[Previous conversation summary]: `. This changes the tree in `snapshot --json` for such sessions (the node's `parentId`, `categoryId`, and `label`). Cursor chats are unchanged. `docs/grok-store-format.md` lists what was observed and what is unverified.
+
+### Fixed
+
+- A Grok turn that is still running no longer switches the whole timeline to one point per model call once it has made two or more calls. The completed turns stay matched to their roots exactly, and the calls after the last recorded turn are shown as one provisional point at the newest call. It is marked `▷` in the TUI's timeline summary and table, and `"in_progress": true` on that checkpoint in `snapshot --json` and `watch --json` (the key is absent on every other checkpoint, and on Cursor chats). The point is taken only when at least one turn matched before it and none of the leftover calls is a compaction; a real mismatch, or a missing or incomplete `usage.json`, still falls back to one point per model call.
+- The status line and the readers of `current.json` (`ctxviz open`, an unpinned `ctxviz tui`) no longer disagree when `XDG_CONFIG_HOME` is set for only one of them. Readers take the freshest valid `current.json` of every candidate state dir: the resolved one, `ctxviz/` in each candidate Cursor dir, and `<grok home>/ctxviz`. A Grok status line whose state dir is `$XDG_CONFIG_HOME/cursor/ctxviz` also writes `current.json` to the dir it would use without that variable (`~/.cursor/ctxviz` when `~/.cursor` exists, else `<grok home>/ctxviz`), since a reader without the variable cannot know the XDG dir. State files stay where they were, a Cursor session's `current.json` is still written once, and `CTXVIZ_STATE_DIR` remains an absolute override: with it set, only that dir is read or written.
+- `ctxviz doctor` reports when more than one candidate state dir holds a `current.json`, names the one that is used, and no longer suggests `export CTXVIZ_CURSOR_DIR=...` for a newer `current.json` of a Grok session in another candidate dir.
+
 ## [0.3.0] - 2026-12-02
 
 Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is deprecated: its sessions are still read, but it gets no new work.
@@ -90,7 +100,7 @@ Initial public release.
 - State is written only under `~/.cursor/ctxviz` (or `$CTXVIZ_STATE_DIR`, which moves every state file), with directories 0700 and files 0600. Stdin payload, theme file, and state file reads are capped. Caveat: opening a WAL-mode store still makes SQLite create `store.db-wal` and `store.db-shm` next to it.
 - No network access and no telemetry.
 
-[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.3.0-rc.1...HEAD
-[0.3.0-rc.1]: https://github.com/vykluong/ctxviz/compare/v0.2.0-rc.1...v0.3.0-rc.1
+[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/vykluong/ctxviz/compare/v0.2.0-rc.1...v0.3.0
 [0.2.0-rc.1]: https://github.com/vykluong/ctxviz/compare/v0.1.0...v0.2.0-rc.1
 [0.1.0]: https://github.com/vykluong/ctxviz/releases/tag/v0.1.0

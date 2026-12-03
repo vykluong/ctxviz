@@ -135,6 +135,38 @@ fn source_filter_skips_a_recorded_session_of_another_source() {
 }
 
 #[test]
+fn follows_the_freshest_current_json_of_the_candidate_state_dirs() {
+    let _g = env_lock();
+    let h = Home::new("tui-follow-candidates");
+    // No CTXVIZ_STATE_DIR: the state dir resolves to ~/.cursor/ctxviz, and a
+    // status line with another environment wrote to <grok home>/ctxviz.
+    let _state = EnvVar::set("CTXVIZ_STATE_DIR", None);
+    let record = |dir: &Path, id: &str, store: &Path, source: Option<&str>, ts: u64| {
+        let cur = CurrentSession {
+            session_id: id.into(),
+            store: Some(store.to_path_buf()),
+            cwd: Some(h.home.clone()),
+            source: source.map(String::from),
+            ts,
+            ..Default::default()
+        };
+        cur.write_to(&dir.join("ctxviz/current.json")).unwrap();
+    };
+    record(&h.home.join(".grok"), synthetic_grok::SESSION_ID, &h.grok, Some("grok"), 200);
+    assert_eq!(try_followed_store_for(None), Ok(h.grok.clone()));
+    // An older file in the resolved state dir does not hide it; a newer one wins.
+    record(&h.home.join(".cursor"), synthetic::AGENT_ID, &h.cursor, None, 100);
+    assert_eq!(try_followed_store_for(None), Ok(h.grok.clone()));
+    record(&h.home.join(".cursor"), synthetic::AGENT_ID, &h.cursor, None, 300);
+    assert_eq!(try_followed_store_for(None), Ok(h.cursor.clone()));
+    // CTXVIZ_STATE_DIR reads that dir alone: with no current.json there, the
+    // fallback is the most recently written session.
+    let _state = EnvVar::set("CTXVIZ_STATE_DIR", Some(h.state.as_os_str()));
+    record(&h.home.join(".grok"), synthetic_grok::SESSION_ID, &h.grok, Some("grok"), 400);
+    assert_eq!(try_followed_store_for(None), Ok(h.cursor.clone()));
+}
+
+#[test]
 fn invalid_ctxviz_source_is_an_error() {
     let _g = env_lock();
     let h = Home::new("tui-follow-invalid");
