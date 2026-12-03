@@ -1,6 +1,6 @@
 [package]
 name = "ctxviz"
-version = "0.2.0-rc.1"
+version = "0.3.0-rc.1"
 edition = "2021"
 description = "Live context visualizer for interactive Grok Build sessions, with read support for the deprecated Cursor CLI"
 rust-version = "1.88"
