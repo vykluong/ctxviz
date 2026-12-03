@@ -205,6 +205,18 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// When the session at `path` was last written, for ranking sessions against
+/// each other: the database's mtime, or the `-wal` mtime when the `-wal` is
+/// newer and not empty. An empty `-wal` is ignored because ctxviz's own
+/// read-only open creates one beside a cleanly closed WAL database, which
+/// would make any session ctxviz just read look newest; a reader never
+/// writes WAL frames, so a non-empty `-wal` always comes from the writer.
+/// `-shm` is never used. Change detection uses [`last_write`] instead.
+pub fn rank_time(path: &Path) -> Option<SystemTime> {
+    let s = last_write(path);
+    s.db_mtime.max(s.wal_mtime.filter(|_| s.wal_size.unwrap_or(0) > 0))
+}
+
 pub fn last_write(path: &Path) -> WriteStamp {
     let md = |p: &Path| std::fs::metadata(p).ok();
     let db = md(path);
@@ -388,7 +400,42 @@ fn stores_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn newest(stores: Vec<PathBuf>) -> Option<PathBuf> {
-    stores.into_iter().max_by_key(|p| last_write(p).latest())
+    stores.into_iter().max_by_key(|p| rank_time(p))
+}
+
+/// Every `<chats>/*/*/store.db`.
+pub fn all_stores(chats: &Path) -> Vec<PathBuf> {
+    subdirs(chats).iter().flat_map(|d| stores_in(d)).collect()
+}
+
+/// The project dir for `cwd`, `<chats>/<md5(abs cwd)>`, plus the one for the
+/// canonical `cwd` when symlinks make it differ (the agent may hash either).
+/// Only the exact workspace: a chat started in a parent or child dir lives
+/// under another hash and does not count.
+pub fn workspace_project_dirs(chats: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![chats.join(project_hash(cwd))];
+    if let Ok(canon) = std::fs::canonicalize(cwd) {
+        let d = chats.join(project_hash(&canon));
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// `store.db` files of the chats in [`workspace_project_dirs`].
+pub fn workspace_stores(chats: &Path, cwd: &Path) -> Vec<PathBuf> {
+    workspace_project_dirs(chats, cwd).iter().flat_map(|d| stores_in(d)).collect()
+}
+
+/// The error text for a workspace without Cursor chats.
+pub fn no_workspace_chats(chats: &Path, cwd: &Path) -> String {
+    format!(
+        "no cursor-agent chats for {} (looked in {}); pass --cwd <workspace> or --latest; \
+         set CTXVIZ_CURSOR_DIR if the agent uses another config dir (ctxviz doctor shows the dirs)",
+        cwd.display(),
+        chats.join(project_hash(cwd)).display()
+    )
 }
 
 /// Store for an exact agent id, searching every project dir. Ids that are not
@@ -430,19 +477,9 @@ pub fn find_store(chat: Option<&str>, cwd: &Path, latest: bool) -> Result<PathBu
     }
     let chats = try_chats_dir()?;
     if latest {
-        let all: Vec<PathBuf> = subdirs(&chats).iter().flat_map(|d| stores_in(d)).collect();
-        return newest(all).with_context(|| format!("no cursor-agent chats in {}", chats.display()));
+        return newest(all_stores(&chats)).with_context(|| format!("no cursor-agent chats in {}", chats.display()));
     }
-    let project = chats.join(project_hash(cwd));
-    match newest(stores_in(&project)) {
-        Some(p) => Ok(p),
-        None => bail!(
-            "no cursor-agent chats for {} (looked in {}); pass --cwd <workspace> or --latest; \
-             set CTXVIZ_CURSOR_DIR if the agent uses another config dir (ctxviz doctor shows the dirs)",
-            cwd.display(),
-            project.display()
-        ),
-    }
+    newest(workspace_stores(&chats, cwd)).with_context(|| no_workspace_chats(&chats, cwd))
 }
 
 #[cfg(test)]

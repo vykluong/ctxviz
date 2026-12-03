@@ -235,9 +235,38 @@ impl GrokSessionBuilder {
         )
     }
 
+    /// Write the `meta.json` sidecar beside the database.
+    pub fn meta_json(&self, v: &Value) -> &Self {
+        write_grok_meta(&self.path, v);
+        self
+    }
+
     pub fn finish(self) -> PathBuf {
         self.path
     }
+}
+
+/// Write `v` as the `meta.json` beside the Grok session database `db`.
+pub fn write_grok_meta(db: &Path, v: &Value) {
+    std::fs::write(db.with_file_name("meta.json"), v.to_string()).unwrap();
+}
+
+/// A `meta.json` like Grok's for a session of `workspace`, with
+/// `updatedAtMs` when given. Every value is invented.
+pub fn grok_meta(session_id: &str, workspace: &Path, updated_at_ms: Option<u64>) -> Value {
+    let mut v = json!({
+        "schemaVersion": 1,
+        "sessionId": session_id,
+        "origin": "host-native",
+        "createdAtMs": synthetic::CREATED_AT,
+        "title": synthetic_grok::TITLE,
+        "isArchived": false,
+        "workspacePaths": [workspace],
+    });
+    if let Some(t) = updated_at_ms {
+        v["updatedAtMs"] = json!(t);
+    }
+    v
 }
 
 /// Invented values of the synthetic Grok session.

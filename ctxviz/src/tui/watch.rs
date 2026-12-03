@@ -23,9 +23,21 @@ pub enum WatchEvent {
 }
 
 /// Store an unpinned TUI should show: `current.json`'s store (for a Grok
-/// session without one, its id under the Grok home), else the most recently
-/// written session of any source (`CTXVIZ_SOURCE` narrows it).
+/// session without one, its id under the Grok home). When that session is
+/// gone, the newest session of the workspace `current.json` records (none
+/// when it records no workspace), never one of another project. Without a
+/// `current.json` (the status line has not run yet), the most recently
+/// written session of any source and workspace. `CTXVIZ_SOURCE` narrows both.
 pub fn followed_store() -> Option<PathBuf> {
+    let source = crate::commands::statusline::parse_source_env(
+        std::env::var(crate::commands::statusline::SOURCE_ENV).ok().as_deref(),
+    )
+    .ok()
+    .flatten();
+    let select = |cwd: &Path, latest: bool| {
+        let sel = crate::commands::Selection { chat: None, cwd, latest, source };
+        crate::commands::select_session(&sel).ok()
+    };
     if let Some(cur) = CurrentSession::read() {
         let grok_db = || {
             let dir = cur.grok_dir.clone().or_else(|| grok::try_grok_dir().ok())?;
@@ -39,15 +51,9 @@ pub fn followed_store() -> Option<PathBuf> {
         if found.is_some() {
             return found;
         }
+        return cur.cwd.as_deref().and_then(|cwd| select(cwd, false));
     }
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let source = crate::commands::statusline::parse_source_env(
-        std::env::var(crate::commands::statusline::SOURCE_ENV).ok().as_deref(),
-    )
-    .ok()
-    .flatten();
-    let sel = crate::commands::Selection { chat: None, cwd: &cwd, cwd_given: false, latest: true, source };
-    crate::commands::select_session(&sel).ok()
+    select(&std::env::current_dir().unwrap_or_default(), true)
 }
 
 /// Spawn the watcher. `Some(store)` pins it; `None` follows `current.json`.

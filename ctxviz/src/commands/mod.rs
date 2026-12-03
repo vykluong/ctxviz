@@ -12,23 +12,24 @@ pub mod watch;
 use crate::source::{grok, SourceKind};
 use crate::{store, text};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Store selection flags shared by snapshot, tui, watch, doctor.
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct StoreArgs {
     /// Grok session id, Grok session dir, path to session.sqlite, Cursor agent
-    /// id, or path to store.db (default: see --source).
+    /// id, or path to store.db (default: the newest session of the workspace).
     #[arg(long)]
     pub chat: Option<String>,
-    /// Workspace whose latest Cursor chat to use (default: current directory).
+    /// Workspace whose newest session to use (default: current directory).
     #[arg(long)]
     pub cwd: Option<PathBuf>,
     /// Use the most recently written session of any source and workspace
     /// (overrides --cwd).
     #[arg(long)]
     pub latest: bool,
-    /// Session source: cursor or grok (default: grok when the Grok home has
-    /// sessions, else cursor). Env: CTXVIZ_SOURCE.
+    /// Only consider this session source: cursor or grok (default: both).
+    /// Env: CTXVIZ_SOURCE.
     #[arg(long, value_name = "SOURCE")]
     pub source: Option<statusline::SourceArg>,
 }
@@ -45,14 +46,7 @@ impl StoreArgs {
             Some(s) => Some(s.into()),
             None => statusline::parse_source_env(std::env::var(statusline::SOURCE_ENV).ok().as_deref())?,
         };
-        let sel = Selection {
-            chat: self.chat.as_deref(),
-            cwd: &cwd,
-            cwd_given: self.cwd.is_some(),
-            latest: self.latest,
-            source,
-        };
-        select_session(&sel)
+        select_session(&Selection { chat: self.chat.as_deref(), cwd: &cwd, latest: self.latest, source })
     }
 }
 
@@ -60,84 +54,177 @@ impl StoreArgs {
 #[derive(Debug, Clone, Copy)]
 pub struct Selection<'a> {
     pub chat: Option<&'a str>,
+    /// The workspace: `--cwd`, else the current directory.
     pub cwd: &'a Path,
-    /// `--cwd` was passed: a Cursor workspace selector, so with no source
-    /// given it selects Cursor.
-    pub cwd_given: bool,
     pub latest: bool,
+    /// Only this source (`--source` or `CTXVIZ_SOURCE`).
     pub source: Option<SourceKind>,
+}
+
+/// A session database that selection may pick.
+struct Candidate {
+    path: PathBuf,
+    /// See [`grok_rank_time`] and [`store::rank_time`].
+    time: Option<SystemTime>,
+    grok: bool,
 }
 
 /// Pick a session database across sources.
 ///
-/// - `chat`: an existing file is used as is; a dir holding `session.sqlite`
-///   (or `store.db`) means that file; otherwise a valid id is looked up as a
-///   Grok session, then as a Cursor agent (only the one `source` when set).
-/// - `latest`: the most recently written session of the allowed sources.
-/// - neither: Grok's newest session when `source` is Grok, or when no source
-///   and no `--cwd` is given and the Grok home has sessions; else the newest
-///   Cursor chat for `cwd`.
+/// - `chat`: a path (it has a path separator, names an existing file, or
+///   names a dir holding `session.sqlite` or `store.db`) is used directly;
+///   anything else is a session id, looked up as a Grok session, then as a
+///   Cursor agent. A path whose source conflicts with `source` is an error.
+/// - `latest`: the most recently written session of any workspace.
+/// - neither: the most recently written session of the workspace `cwd`. A
+///   Grok session belongs to it when a `workspacePaths` entry of its
+///   `meta.json` is the same dir (compared canonicalized); a Cursor chat when
+///   it lives under the project hash of `cwd`. Only the exact dir counts, not
+///   a parent or child, as in the Cursor CLI's own layout. When nothing
+///   matches, the error names the workspace and suggests `--latest`.
+///
+/// `source` limits every case to that source. Ranking: Grok's own
+/// `updatedAtMs` when `meta.json` has it, else the database mtime (see
+/// [`store::rank_time`]); a tie, or no time at all, goes to Grok.
+///
+/// Cursor lookup errors (no `HOME`, a bad `CURSOR_CONFIG_DIR`) are returned
+/// when Cursor was asked for or no Grok home exists; otherwise they are
+/// added to the "nothing found" error.
 pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
+    let grok_dir = grok::try_grok_dir();
+    let grok_home = grok_dir.as_ref().ok().filter(|d| d.is_dir()).cloned();
+    let cursor_fatal = sel.source == Some(SourceKind::Cursor) || grok_home.is_none();
+    if let Some(chat) = sel.chat {
+        return select_chat(sel, chat, &grok_dir, cursor_fatal);
+    }
+    let allows = |k: SourceKind| sel.source.is_none_or(|s| s == k);
+    let ws = (!sel.latest).then(|| Workspace::new(sel.cwd));
+
+    let mut found: Vec<Candidate> = Vec::new();
+    let mut grok_total = 0;
+    if allows(SourceKind::Grok) {
+        if let Some(home) = &grok_home {
+            let (c, total) = grok_candidates(home, ws.as_ref());
+            found.extend(c);
+            grok_total = total;
+        }
+    }
+    let mut cursor_msg = None;
+    if allows(SourceKind::Cursor) {
+        match store::try_chats_dir() {
+            Ok(chats) => {
+                let stores = match &ws {
+                    Some(_) => store::workspace_stores(&chats, sel.cwd),
+                    None => store::all_stores(&chats),
+                };
+                found.extend(stores.into_iter().map(|p| Candidate {
+                    time: store::rank_time(&p),
+                    path: p,
+                    grok: false,
+                }));
+                cursor_msg = Some(match &ws {
+                    Some(_) => store::no_workspace_chats(&chats, sel.cwd),
+                    None => format!("no cursor-agent chats in {}", chats.display()),
+                });
+            }
+            Err(e) if cursor_fatal => return Err(e),
+            Err(e) => cursor_msg = Some(format!("Cursor: {e:#}")),
+        }
+    }
+    if let Some(best) = found.into_iter().max_by_key(|c| (c.time, c.grok)) {
+        return Ok(best.path);
+    }
+
+    // Nothing found. Grok is mentioned only when a Grok home exists or Grok
+    // was asked for; without one, the Cursor message leads as before.
+    let grok_msg = match (&grok_dir, &grok_home) {
+        _ if !allows(SourceKind::Grok) => None,
+        (Ok(d), Some(_)) if grok_total > 0 && ws.is_some() => {
+            Some(format!("no Grok session for workspace {} in {}", sel.cwd.display(), grok::sessions_dir(d).display()))
+        }
+        _ if grok_home.is_some() || sel.source == Some(SourceKind::Grok) => Some(no_grok_sessions(&grok_dir)),
+        _ => None,
+    };
+    let mut parts: Vec<String> = [grok_msg, cursor_msg].into_iter().flatten().collect();
+    if ws.is_some() && grok_home.is_some() && allows(SourceKind::Grok) {
+        parts.push("pass --latest for the newest session of any workspace".into());
+    }
+    anyhow::bail!("{}", parts.join("; "))
+}
+
+/// The `--chat` case of [`select_session`].
+fn select_chat(
+    sel: &Selection<'_>,
+    chat: &str,
+    grok_dir: &anyhow::Result<PathBuf>,
+    cursor_fatal: bool,
+) -> anyhow::Result<PathBuf> {
     use anyhow::{bail, Context};
     let allows = |k: SourceKind| sel.source.is_none_or(|s| s == k);
-    let grok_dir = grok::try_grok_dir();
-
-    if let Some(chat) = sel.chat {
-        let p = Path::new(chat);
-        if p.is_file() {
-            return Ok(p.to_path_buf());
+    let p = Path::new(chat);
+    let has_sep = chat.contains('/') || chat.contains(std::path::MAIN_SEPARATOR);
+    if p.is_file() {
+        if let (Some(want), Some(kind)) = (sel.source, db_kind(p)) {
+            if want != kind {
+                bail!(
+                    "{} is a {} session, but the source is {} (--source or CTXVIZ_SOURCE)",
+                    p.display(),
+                    source_label(kind),
+                    source_label(want)
+                );
+            }
         }
-        if p.is_dir() {
-            return [grok::SESSION_DB, "store.db"]
+        return Ok(p.to_path_buf());
+    }
+    if p.is_dir() {
+        let dbs: Vec<PathBuf> =
+            [grok::SESSION_DB, "store.db"].into_iter().map(|f| p.join(f)).filter(|f| f.is_file()).collect();
+        if has_sep || !dbs.is_empty() {
+            if dbs.is_empty() {
+                bail!("{} has no session.sqlite or store.db", p.display());
+            }
+            return dbs
                 .into_iter()
-                .map(|f| p.join(f))
-                .find(|f| f.is_file())
-                .with_context(|| format!("{} has no session.sqlite or store.db", p.display()));
+                .find(|f| db_kind(f).is_some_and(allows))
+                .with_context(|| format!("{} holds no {} session", p.display(), sel.source.map_or("", source_label)));
         }
-        if !text::valid_id(chat) {
-            bail!("{chat:?} is neither a session file, a session dir, nor a valid session id");
-        }
-        if allows(SourceKind::Grok) {
-            match &grok_dir {
-                Ok(dir) => {
-                    if let Some(db) = grok::session_db_in(dir, chat) {
-                        return Ok(db);
-                    }
+    }
+    if !text::valid_id(chat) {
+        bail!("{chat:?} is neither a session file, a session dir, nor a valid session id");
+    }
+    if allows(SourceKind::Grok) {
+        match grok_dir {
+            Ok(dir) => {
+                if let Some(db) = grok::session_db_in(dir, chat) {
+                    return Ok(db);
                 }
-                Err(e) if sel.source == Some(SourceKind::Grok) => return Err(anyhow::anyhow!("{e:#}")),
-                Err(_) => {}
             }
+            Err(e) if sel.source == Some(SourceKind::Grok) => bail!("{e:#}"),
+            Err(_) => {}
         }
-        if allows(SourceKind::Cursor) {
-            if let Some(db) = store::try_store_for_agent(chat).ok().flatten() {
-                return Ok(db);
-            }
-        }
-        bail!("no {} session with id {chat}", sel.source.map_or("Grok or Cursor", source_label));
     }
+    let mut cursor_err = None;
+    if allows(SourceKind::Cursor) {
+        match store::try_store_for_agent(chat) {
+            Ok(Some(db)) => return Ok(db),
+            Ok(None) => {}
+            Err(e) if cursor_fatal => return Err(e.context(format!("looking up Cursor agent {chat}"))),
+            Err(e) => cursor_err = Some(format!("{e:#}")),
+        }
+    }
+    let label = sel.source.map_or("Grok or Cursor", source_label);
+    match cursor_err {
+        Some(e) => bail!("no {label} session with id {chat} (Cursor: {e})"),
+        None => bail!("no {label} session with id {chat}"),
+    }
+}
 
-    let newest_grok = || grok_dir.as_ref().ok().and_then(|d| newest_grok_session(d));
-    if sel.latest {
-        let grok = allows(SourceKind::Grok).then(newest_grok).flatten();
-        let cursor = allows(SourceKind::Cursor).then(|| store::find_store(None, sel.cwd, true));
-        let cursor_err = match &cursor {
-            Some(Err(e)) => Some(format!("{e:#}")),
-            _ => None,
-        };
-        let cursor = cursor.and_then(Result::ok);
-        return [grok, cursor].into_iter().flatten().max_by_key(|p| store::last_write(p).latest()).with_context(|| {
-            let grok_msg = allows(SourceKind::Grok).then(|| no_grok_sessions(&grok_dir));
-            [grok_msg, cursor_err].into_iter().flatten().collect::<Vec<_>>().join("; ")
-        });
-    }
-    match sel.source {
-        Some(SourceKind::Grok) => newest_grok().with_context(|| no_grok_sessions(&grok_dir)),
-        Some(SourceKind::Cursor) => store::find_store(None, sel.cwd, false),
-        None if sel.cwd_given => store::find_store(None, sel.cwd, false),
-        None => match newest_grok() {
-            Some(p) => Ok(p),
-            None => store::find_store(None, sel.cwd, false).with_context(|| no_grok_sessions(&grok_dir)),
-        },
+/// The source of a session database, by file name.
+fn db_kind(p: &Path) -> Option<SourceKind> {
+    match p.file_name()?.to_str()? {
+        grok::SESSION_DB => Some(SourceKind::Grok),
+        "store.db" => Some(SourceKind::Cursor),
+        _ => None,
     }
 }
 
@@ -155,14 +242,61 @@ fn no_grok_sessions(grok_dir: &anyhow::Result<PathBuf>) -> String {
     }
 }
 
-/// The most recently written `<grok dir>/agent-host/sessions/*/session.sqlite`.
+/// A workspace dir in the forms a recorded path is compared against.
+struct Workspace {
+    abs: PathBuf,
+    canon: Option<PathBuf>,
+}
+
+impl Workspace {
+    fn new(dir: &Path) -> Workspace {
+        Workspace { abs: store::abspath(dir), canon: std::fs::canonicalize(dir).ok() }
+    }
+
+    /// Whether `p` names this dir, exactly (canonicalized when it exists).
+    fn is(&self, p: &Path) -> bool {
+        if store::abspath(p) == self.abs || self.canon.as_deref() == Some(p) {
+            return true;
+        }
+        self.canon.is_some() && std::fs::canonicalize(p).ok() == self.canon
+    }
+}
+
+/// Grok sessions under `grok_dir` (only those of `ws` when given), and how
+/// many sessions there are in all. A dir without `session.sqlite` is skipped.
+fn grok_candidates(grok_dir: &Path, ws: Option<&Workspace>) -> (Vec<Candidate>, usize) {
+    let Ok(rd) = std::fs::read_dir(grok::sessions_dir(grok_dir)) else { return (Vec::new(), 0) };
+    let mut total = 0;
+    let mut out = Vec::new();
+    for dir in rd.filter_map(|e| e.ok()).map(|e| e.path()) {
+        let db = dir.join(grok::SESSION_DB);
+        if !db.is_file() {
+            continue;
+        }
+        total += 1;
+        let meta = grok::read_session_meta(&dir);
+        if let Some(ws) = ws {
+            if !meta.as_ref().is_some_and(|m| m.workspace_paths.iter().any(|p| ws.is(p))) {
+                continue;
+            }
+        }
+        out.push(Candidate { time: grok_rank_time(&db, meta.as_ref()), path: db, grok: true });
+    }
+    (out, total)
+}
+
+/// When a Grok session was last written: `updatedAtMs` from its `meta.json`
+/// (written by Grok, untouched by ctxviz), else [`store::rank_time`].
+fn grok_rank_time(db: &Path, meta: Option<&grok::SessionMeta>) -> Option<SystemTime> {
+    match meta.and_then(|m| m.updated_at_ms) {
+        Some(ms) => Some(UNIX_EPOCH + Duration::from_millis(ms)),
+        None => store::rank_time(db),
+    }
+}
+
+/// The most recently written Grok session under `grok_dir`, of any workspace.
 pub fn newest_grok_session(grok_dir: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(grok::sessions_dir(grok_dir))
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path().join(grok::SESSION_DB))
-        .filter(|p| p.is_file())
-        .max_by_key(|p| store::last_write(p).latest())
+    grok_candidates(grok_dir, None).0.into_iter().max_by_key(|c| c.time).map(|c| c.path)
 }
 
 /// Theme selection shared by statusline, tui, notify-test, snapshot, watch

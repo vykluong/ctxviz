@@ -5,7 +5,9 @@
 
 mod common;
 
-use common::{synthetic, synthetic_grok, write_synthetic_grok_session, write_synthetic_store, TempDir};
+use common::{
+    grok_meta, synthetic, synthetic_grok, write_grok_meta, write_synthetic_grok_session, write_synthetic_store, TempDir,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -24,8 +26,10 @@ const DIR_VARS: [&str; 9] = [
     "KITTY_WINDOW_ID",
 ];
 
-/// A temp `HOME` with an optional Grok session in `~/.grok` and an optional
-/// Cursor chat in `~/.cursor/chats/<md5(home)>/<agent id>/store.db`.
+/// A temp `HOME` with an optional Grok session in `~/.grok` (its `meta.json`
+/// names `HOME` as the workspace, without `updatedAtMs`) and an optional
+/// Cursor chat in `~/.cursor/chats/<md5(home)>/<agent id>/store.db`. Commands
+/// run with `HOME` as the cwd, so both belong to the default workspace.
 struct Home {
     _root: TempDir,
     home: PathBuf,
@@ -38,7 +42,11 @@ impl Home {
         let home = root.join("home");
         let state = root.join("state");
         std::fs::create_dir_all(&home).unwrap();
-        let g = grok.then(|| write_synthetic_grok_session(&home.join(".grok")));
+        let g = grok.then(|| {
+            let db = write_synthetic_grok_session(&home.join(".grok"));
+            write_grok_meta(&db, &grok_meta(GROK, &home, None));
+            db
+        });
         let c = cursor.then(|| {
             let dir = home.join(".cursor/chats").join(ctxviz::store::project_hash(&home)).join(synthetic::AGENT_ID);
             std::fs::create_dir_all(&dir).unwrap();
@@ -87,7 +95,9 @@ fn find_id(v: &serde_json::Value) -> Option<String> {
 
 /// Set the mtime of `db` (and its WAL, when present) to `secs_ago` seconds ago.
 fn age(db: &Path, secs_ago: u64) {
-    let t = SystemTime::now() - Duration::from_secs(secs_ago);
+    // One base time per process, so two calls with the same age give the same mtime.
+    static BASE: std::sync::OnceLock<SystemTime> = std::sync::OnceLock::new();
+    let t = *BASE.get_or_init(SystemTime::now) - Duration::from_secs(secs_ago);
     for p in [db.to_path_buf(), PathBuf::from(format!("{}-wal", db.display()))] {
         if let Ok(f) = std::fs::File::options().write(true).open(&p) {
             f.set_modified(t).unwrap();
@@ -125,20 +135,176 @@ fn chat_id_finds_cursor_agent_too() {
 }
 
 #[test]
-fn default_prefers_grok_when_both_exist() {
+fn default_picks_the_newest_session_of_the_workspace() {
     let (h, g, c) = Home::new("select-default-both", true, true);
-    // Even with the Cursor chat newer, the default is Grok.
-    age(&g.unwrap(), 600);
-    age(&c.unwrap(), 10);
-    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(GROK));
-    // --source and CTXVIZ_SOURCE override; the flag wins over the env.
-    assert_eq!(h.snapshot(&["--source", "cursor"], &[]).as_deref(), Ok(CURSOR));
-    assert_eq!(h.snapshot(&[], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(CURSOR));
-    assert_eq!(h.snapshot(&["--source", "grok"], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(GROK));
-    // --cwd is a Cursor workspace selector.
+    let (g, c) = (g.unwrap(), c.unwrap());
+    // Grok older than Cursor: Cursor.
+    age(&g, 600);
+    age(&c, 10);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
     assert_eq!(h.snapshot(&["--cwd", h.home.to_str().unwrap()], &[]).as_deref(), Ok(CURSOR));
+    // --source and CTXVIZ_SOURCE narrow; the flag wins over the env.
+    assert_eq!(h.snapshot(&["--source", "grok"], &[]).as_deref(), Ok(GROK));
+    assert_eq!(h.snapshot(&[], &[("CTXVIZ_SOURCE", "grok")]).as_deref(), Ok(GROK));
+    assert_eq!(h.snapshot(&["--source", "cursor"], &[("CTXVIZ_SOURCE", "grok")]).as_deref(), Ok(CURSOR));
+    // Cursor older than Grok: Grok.
+    age(&g, 5);
+    age(&c, 600);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(GROK));
+    // A tie goes to Grok.
+    age(&g, 100);
+    age(&c, 100);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(GROK));
+    // Grok's own updatedAtMs wins over the database mtime.
+    age(&g, 3600);
+    age(&c, 10);
+    write_grok_meta(&g, &grok_meta(GROK, &h.home, Some(now_ms())));
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(GROK));
+    write_grok_meta(&g, &grok_meta(GROK, &h.home, Some(now_ms() - 3_600_000)));
+    age(&g, 1);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
     let err = h.snapshot(&[], &[("CTXVIZ_SOURCE", "claude")]).unwrap_err();
     assert!(err.contains("is not cursor or grok"), "{err}");
+}
+
+#[test]
+fn cursor_only_user_without_grok_home() {
+    let (h, _, _) = Home::new("select-cursor-only", false, true);
+    assert!(!h.home.join(".grok").exists());
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
+    assert_eq!(h.snapshot(&["--latest"], &[]).as_deref(), Ok(CURSOR));
+    // Another workspace: the Cursor error as before, no Grok mention.
+    let other = h.home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let err = h.snapshot(&["--cwd", other.to_str().unwrap()], &[]).unwrap_err();
+    assert!(err.contains("no cursor-agent chats for") && err.contains("--latest") && !err.contains("Grok"), "{err}");
+    // A Cursor resolution error is surfaced, not swallowed.
+    let bad = [("CURSOR_CONFIG_DIR", "relative/dir")];
+    for args in [&[][..], &["--latest"], &["--chat", CURSOR]] {
+        let err = h.snapshot(args, &bad).unwrap_err();
+        assert!(err.contains("$CURSOR_CONFIG_DIR is not an absolute path"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn grok_session_of_another_workspace_is_not_chosen() {
+    let (h, g, c) = Home::new("select-other-ws", true, true);
+    let (g, c) = (g.unwrap(), c.unwrap());
+    let elsewhere = h.home.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    // The Grok session is newer but belongs to another project.
+    write_grok_meta(&g, &grok_meta(GROK, &elsewhere, Some(now_ms())));
+    age(&c, 600);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
+    assert_eq!(h.snapshot(&["--latest"], &[]).as_deref(), Ok(GROK));
+    assert_eq!(h.snapshot(&["--cwd", elsewhere.to_str().unwrap()], &[]).as_deref(), Ok(GROK));
+    // Without the Cursor chat: an error naming the workspace, not the other session.
+    std::fs::remove_file(&c).unwrap();
+    let err = h.snapshot(&[], &[]).unwrap_err();
+    assert!(err.contains("no Grok session for workspace") && err.contains(h.home.to_str().unwrap()), "{err}");
+    assert!(err.contains("--latest"), "{err}");
+    // A parent of the session's workspace does not count either.
+    write_grok_meta(&g, &grok_meta(GROK, &elsewhere.join("child"), None));
+    std::fs::create_dir_all(elsewhere.join("child")).unwrap();
+    assert!(h.snapshot(&["--cwd", elsewhere.to_str().unwrap()], &[]).is_err());
+    // A symlinked spelling of the workspace matches.
+    let link = h.home.join("link");
+    std::os::unix::fs::symlink(elsewhere.join("child"), &link).unwrap();
+    assert_eq!(h.snapshot(&["--cwd", link.to_str().unwrap()], &[]).as_deref(), Ok(GROK));
+}
+
+#[test]
+fn reading_a_session_does_not_change_the_ranking() {
+    let (h, g, c) = Home::new("select-read-rank", true, true);
+    let (g, c) = (g.unwrap(), c.unwrap());
+    let wal = PathBuf::from(format!("{}-wal", g.display()));
+    assert!(!wal.exists(), "the builder closed the session cleanly");
+    age(&g, 600);
+    age(&c, 10);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
+    // Reading the older Grok session creates an empty -wal beside it.
+    assert_eq!(h.snapshot(&["--chat", GROK], &[]).as_deref(), Ok(GROK));
+    assert!(wal.exists() && std::fs::metadata(&wal).unwrap().len() == 0);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
+    assert_eq!(h.snapshot(&["--latest"], &[]).as_deref(), Ok(CURSOR));
+}
+
+#[test]
+fn session_dir_without_sqlite_is_skipped() {
+    let (h, _, c) = Home::new("select-no-sqlite", false, true);
+    let dir = h.home.join(".grok/agent-host/sessions").join(GROK);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_grok_meta(&dir.join("session.sqlite"), &grok_meta(GROK, &h.home, Some(now_ms())));
+    age(&c.unwrap(), 600);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
+    assert_eq!(h.snapshot(&["--latest"], &[]).as_deref(), Ok(CURSOR));
+    let err = h.snapshot(&["--source", "grok"], &[]).unwrap_err();
+    assert!(err.contains("no Grok sessions in"), "{err}");
+}
+
+#[test]
+fn cwd_with_source_grok_applies_the_workspace() {
+    let (h, _, _) = Home::new("select-cwd-grok", true, false);
+    let other = h.home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let home = h.home.to_str().unwrap();
+    assert_eq!(h.snapshot(&["--cwd", home, "--source", "grok"], &[]).as_deref(), Ok(GROK));
+    let err = h.snapshot(&["--cwd", other.to_str().unwrap(), "--source", "grok"], &[]).unwrap_err();
+    assert!(err.contains("no Grok session for workspace") && err.contains("--latest"), "{err}");
+    // --latest overrides --cwd.
+    assert_eq!(h.snapshot(&["--cwd", other.to_str().unwrap(), "--latest"], &[]).as_deref(), Ok(GROK));
+}
+
+#[test]
+fn chat_id_wins_over_a_same_named_local_folder() {
+    let (h, g, c) = Home::new("select-chat-folder", true, true);
+    // Folders named like the ids in the cwd, without a session database.
+    for id in [GROK, CURSOR] {
+        std::fs::create_dir_all(h.home.join(id)).unwrap();
+        assert_eq!(h.snapshot(&["--chat", id], &[]).as_deref(), Ok(id));
+    }
+    // A bare name is a path when the folder holds a session database.
+    let local = h.home.join("local");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::copy(g.as_ref().unwrap(), local.join("session.sqlite")).unwrap();
+    assert_eq!(h.snapshot(&["--chat", "local"], &[]).as_deref(), Ok(GROK));
+    // A file or dir of the other source than --source is an error.
+    let c = c.unwrap();
+    let err = h.snapshot(&["--chat", c.to_str().unwrap(), "--source", "grok"], &[]).unwrap_err();
+    assert!(err.contains("is a Cursor session, but the source is Grok"), "{err}");
+    let err = h.snapshot(&["--chat", g.unwrap().to_str().unwrap(), "--source", "cursor"], &[]).unwrap_err();
+    assert!(err.contains("is a Grok session, but the source is Cursor"), "{err}");
+    let err = h.snapshot(&["--chat", "local", "--source", "cursor"], &[]).unwrap_err();
+    assert!(err.contains("holds no Cursor session"), "{err}");
+}
+
+#[test]
+fn hostile_meta_json_is_ignored() {
+    let (h, g, _) = Home::new("select-hostile-meta", true, false);
+    let g = g.unwrap();
+    let home = h.home.to_str().unwrap().to_string();
+    let hostile = [
+        // Oversized, though it names the workspace.
+        format!(r#"{{"workspacePaths":["{home}"],"pad":"{}"}}"#, "x".repeat(100_000)),
+        // Wrong types.
+        format!(r#"{{"workspacePaths":"{home}"}}"#),
+        r#"{"workspacePaths":[1,null,{"a":2}],"updatedAtMs":"soon"}"#.to_string(),
+        "[1,2,3]".to_string(),
+        "not json".to_string(),
+        // A control character in the path.
+        serde_json::json!({ "workspacePaths": [format!("{home}\u{1b}[31m")] }).to_string(),
+        serde_json::json!({ "workspacePaths": [format!("{home}\n")] }).to_string(),
+    ];
+    for meta in &hostile {
+        std::fs::write(g.with_file_name("meta.json"), meta).unwrap();
+        let err = h.snapshot(&[], &[]).unwrap_err();
+        assert!(err.contains("no Grok session for workspace") && !err.contains('\u{1b}'), "{err}");
+        assert_eq!(h.snapshot(&["--latest"], &[]).as_deref(), Ok(GROK));
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis() as u64
 }
 
 #[test]
@@ -151,7 +317,8 @@ fn default_falls_back_to_cursor_without_grok_sessions() {
     assert!(err.contains("no Grok sessions in"), "{err}");
     let (h, _, _) = Home::new("select-default-none", false, false);
     let err = h.snapshot(&[], &[]).unwrap_err();
-    assert!(err.contains("no Grok sessions in") && err.contains("no cursor-agent chats"), "{err}");
+    // No Grok home: the Cursor error alone.
+    assert!(err.contains("no cursor-agent chats") && !err.contains("Grok"), "{err}");
 }
 
 #[test]

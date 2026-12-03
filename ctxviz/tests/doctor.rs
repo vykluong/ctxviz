@@ -95,9 +95,6 @@ fn doctor_without_a_store_is_info() {
     let (code, text) = doctor(&home, None);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("INFO: no chat has a checkpoint yet"), "{text}");
-    // Grok comes first in the --latest error since Grok is the default source.
-    assert!(
-        text.contains("INFO: no store: no Grok sessions in") && text.contains("; no cursor-agent chats in"),
-        "{text}"
-    );
+    // Without a Grok home, the error is the Cursor one and does not mention Grok.
+    assert!(text.contains("INFO: no store: no cursor-agent chats in") && !text.contains("no Grok"), "{text}");
 }

@@ -605,6 +605,38 @@ fn followed_store_follows_override() {
 }
 
 #[test]
+fn followed_store_stays_in_the_workspace_when_the_session_is_gone() {
+    // current.json names a store that no longer exists: follow the newest
+    // chat of its workspace, never an unrelated newer one.
+    let _g = env_lock();
+    let root = TempDir::new("hardening-followed-gone");
+    let _env = bare_env(&root.0.join("home"));
+    let a = root.0.join("a");
+    let _ctxviz = EnvVar::set("CTXVIZ_CURSOR_DIR", Some(&a));
+    let (ws, other) = (root.0.join("ws"), root.0.join("other"));
+    let unrelated = make_store_in(&a, &store::project_hash(&other), "agent-other");
+    let record = |cwd: Option<&Path>| {
+        let cur = CurrentSession {
+            session_id: "agent-gone".into(),
+            store: Some(a.join("chats/gone/agent-gone/store.db")),
+            cwd: cwd.map(Path::to_path_buf),
+            ts: 1,
+            ..Default::default()
+        };
+        cur.write_to(&a.join("ctxviz/current.json")).unwrap();
+    };
+    record(Some(&ws));
+    assert_eq!(ctxviz::tui::watch::followed_store(), None);
+    record(None);
+    assert_eq!(ctxviz::tui::watch::followed_store(), None);
+    let same = make_store_in(&a, &store::project_hash(&ws), "agent-same");
+    record(Some(&ws));
+    assert_eq!(ctxviz::tui::watch::followed_store(), Some(same));
+    record(Some(&other));
+    assert_eq!(ctxviz::tui::watch::followed_store(), Some(unrelated));
+}
+
+#[test]
 fn deep_groups_fail_fast() {
     let blob = vec![0x0bu8; 300_000];
     let start = std::time::Instant::now();
