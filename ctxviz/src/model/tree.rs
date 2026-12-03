@@ -431,6 +431,17 @@ fn title(s: &str) -> String {
     out
 }
 
+/// Whether `msg` has the shape of a Grok compaction summary: role `user`,
+/// content a plain string (not a list of parts), starting with exactly
+/// [`categories::GROK_SUMMARY_PREFIX`]. Nothing is trimmed or case-folded.
+/// A prompt the user typed is stored as a list with one text part wrapped in
+/// `<user_query>`, so typing the prefix does not produce this shape. The
+/// caller also checks the source and the position ([`build_tree_in`]).
+pub fn is_grok_summary(msg: &Value) -> bool {
+    msg.get("role").and_then(Value::as_str) == Some("user")
+        && msg.get("content").and_then(Value::as_str).is_some_and(|t| t.starts_with(categories::GROK_SUMMARY_PREFIX))
+}
+
 // --------------------------------------------------------------------------
 // Tree
 
@@ -449,6 +460,11 @@ pub fn build_tree_in(session: SessionRef<'_>, message_ids: &[String], breakdown:
 
     let mut sections = [0u64; SECTION_TAGS.len()];
     let grok = session.kind() == SourceKind::Grok;
+    // Grok's breakdown can lag a compaction (a root written after `/compact`
+    // was seen still carrying the earlier numbers, with no summary tokens).
+    // Until it counts a summary, the text stays in the conversation, as the
+    // breakdown has it, instead of under a category shown as 0.
+    let counts_summary = server.get(categories::SUMMARY_CATEGORY).is_some_and(|&t| t > 0);
     let (mut turn, mut turn_count) = ("turn:0".to_string(), 0u64);
     tree.add(
         turn.clone(),
@@ -475,6 +491,27 @@ pub fn build_tree_in(session: SessionRef<'_>, message_ids: &[String], breakdown:
                 "System prompt".into(),
                 "system_prompt",
                 &text,
+                None,
+            );
+            continue;
+        }
+
+        // A Grok compaction summary goes under Summarized conversation, where
+        // Grok's own breakdown counts it. Only for a Grok session, only when
+        // that breakdown has tokens in the category (`counts_summary`), only
+        // for the exact shape [`is_grok_summary`] checks, and only before the
+        // first user query: compaction replaces the history, so the summary
+        // sits with the context messages, ahead of every later turn. The
+        // whole message is the summary, so no section is carved out of it.
+        if grok && counts_summary && turn_count == 0 && is_grok_summary(&msg) {
+            let text = msg.get("content").and_then(Value::as_str).unwrap_or_default();
+            tree.add(
+                format!("msg:{i}:0"),
+                Some(&format!("category:{}", categories::SUMMARY_CATEGORY)),
+                "message",
+                categories::GROK_SUMMARY_LABEL.into(),
+                categories::SUMMARY_CATEGORY,
+                text,
                 None,
             );
             continue;
@@ -781,6 +818,125 @@ mod tests {
         assert!(!tree.nodes.iter().any(|n| n.category_id == "mcp" && n.kind != "category"));
         let conv = tree.nodes.iter().find(|n| n.category_id == "conversation" && n.kind == "message").unwrap();
         assert_eq!(conv.text.as_deref(), Some(ctx));
+    }
+
+    const SUMMARY: &str =
+        "[Previous conversation summary]: Summary:\n\n1. Primary Request: count <rules>x</rules> gadgets";
+
+    /// The message list of a compacted Grok session, as captured: system
+    /// prompt, context message, summary, then the turns after the compaction.
+    fn compacted_blobs(summary: Value) -> Vec<(&'static str, Value)> {
+        vec![
+            ("s", json!({"role": "system", "content": "sys"})),
+            ("c", json!({"role": "user", "content": "<user_info>u</user_info>"})),
+            ("m", summary),
+            ("q", json!({"role": "user", "content": [{"type": "text", "text": "<user_query>next</user_query>"}]})),
+            ("a", json!({"role": "assistant", "content": [{"type": "text", "text": "done"}]})),
+        ]
+    }
+
+    fn ids(blobs: &[(&'static str, Value)]) -> Vec<String> {
+        blobs.iter().map(|(id, _)| id.to_string()).collect()
+    }
+
+    /// A breakdown in which Grok counts a summary.
+    fn summary_breakdown(tokens: u64) -> [BreakdownEntry; 1] {
+        [BreakdownEntry {
+            id: "summarized_conversation".into(),
+            label: "Summarized conversation".into(),
+            estimated_tokens: tokens,
+        }]
+    }
+
+    fn summary_nodes(tree: &Tree) -> Vec<&Node> {
+        tree.nodes.iter().filter(|n| n.category_id == "summarized_conversation" && n.kind != "category").collect()
+    }
+
+    #[test]
+    fn grok_compaction_summary_goes_to_summarized_conversation() {
+        let blobs = compacted_blobs(json!({"role": "user", "content": SUMMARY}));
+        let (store, _dir) = temp_grok_store("summary", &blobs);
+        let tree = build_tree_in((&store).into(), &ids(&blobs), &summary_breakdown(623)).unwrap();
+        let nodes = summary_nodes(&tree);
+        assert_eq!(nodes.len(), 1, "{:#?}", tree.nodes);
+        let n = nodes[0];
+        assert_eq!((n.kind.as_str(), n.label.as_str()), ("message", "Compaction summary"));
+        assert_eq!(n.parent_id.as_deref(), Some("category:summarized_conversation"));
+        // The whole text, sections and all, stays in the summary.
+        assert_eq!(n.text.as_deref(), Some(SUMMARY));
+        assert_eq!((n.character_count, n.estimated_tokens), (chars(SUMMARY), categories::estimate(SUMMARY)));
+        assert!(!tree.nodes.iter().any(|n| n.category_id == "rules" && n.kind != "category"));
+        // The category shows Grok's number and keeps the local one beside it.
+        let top = tree.nodes.iter().find(|n| n.id == "category:summarized_conversation").unwrap();
+        assert_eq!((top.estimated_tokens, top.local_estimate), (623, Some(categories::estimate(SUMMARY))));
+        // The conversation keeps the context message and the later turn only.
+        let conv = |tree: &Tree| -> Vec<String> {
+            let msgs = tree.nodes.iter().filter(|n| n.category_id == "conversation" && n.kind == "message");
+            msgs.map(|n| n.text.clone().unwrap()).collect()
+        };
+        assert_eq!(conv(&tree), ["<user_info>u</user_info>", "<user_query>next</user_query>", "done"]);
+
+        // While Grok's breakdown counts no summary (absent or 0, as on a root
+        // written before the breakdown caught up), the text stays in the
+        // conversation instead of under a category shown as 0.
+        for server in [&summary_breakdown(0)[..], &[]] {
+            let tree = build_tree_in((&store).into(), &ids(&blobs), server).unwrap();
+            assert!(summary_nodes(&tree).is_empty(), "{:#?}", tree.nodes);
+            assert_eq!(conv(&tree).len(), 4);
+        }
+    }
+
+    /// Cursor output must match the Python reference: no reclassification.
+    #[test]
+    fn cursor_message_with_the_summary_prefix_stays_in_the_conversation() {
+        let blobs = compacted_blobs(json!({"role": "user", "content": SUMMARY}));
+        let store = temp_store("summary-cursor", &blobs);
+        let tree = build_tree(&store, &ids(&blobs), &summary_breakdown(623)).unwrap();
+        assert!(summary_nodes(&tree).is_empty());
+        // As before, the rules section inside it is carved out.
+        assert!(tree.nodes.iter().any(|n| n.category_id == "rules" && n.kind == "item"));
+        let conv = tree.nodes.iter().filter(|n| n.category_id == "conversation" && n.kind == "message");
+        assert!(conv
+            .clone()
+            .any(|n| n.text.as_deref().is_some_and(|t| t.starts_with("[Previous conversation summary]"))));
+    }
+
+    #[test]
+    fn grok_text_that_only_resembles_a_summary_stays_in_the_conversation() {
+        let near_misses = [
+            // A list of parts, the shape of a typed prompt.
+            json!({"role": "user", "content": [{"type": "text", "text": SUMMARY}]}),
+            // Not at the very start, or not the exact characters.
+            json!({"role": "user", "content": format!(" {SUMMARY}")}),
+            json!({"role": "user", "content": format!("\n{SUMMARY}")}),
+            json!({"role": "user", "content": "[Previous conversation summary] no colon"}),
+            json!({"role": "user", "content": "[Previous conversation summary]:no space"}),
+            json!({"role": "user", "content": "[previous conversation summary]: lower case"}),
+            json!({"role": "user", "content": "<user_info>[Previous conversation summary]: inside</user_info>"}),
+            // Another role.
+            json!({"role": "assistant", "content": SUMMARY}),
+            json!({"role": "tool", "content": SUMMARY}),
+            json!({"content": SUMMARY}),
+        ];
+        for (k, msg) in near_misses.into_iter().enumerate() {
+            assert!(!is_grok_summary(&msg), "{msg}");
+            let blobs = compacted_blobs(msg);
+            let (store, _dir) = temp_grok_store(&format!("summary-miss-{k}"), &blobs);
+            let tree = build_tree_in((&store).into(), &ids(&blobs), &summary_breakdown(623)).unwrap();
+            drop(store);
+            assert!(summary_nodes(&tree).is_empty(), "case {k}: {:#?}", tree.nodes);
+        }
+
+        // The right shape, but after the first user query: not where a
+        // compaction puts its summary.
+        let mut blobs = compacted_blobs(json!({"role": "user", "content": "<user_info>v</user_info>"}));
+        blobs.push(("late", json!({"role": "user", "content": SUMMARY})));
+        let (store, _dir) = temp_grok_store("summary-late", &blobs);
+        let tree = build_tree_in((&store).into(), &ids(&blobs), &summary_breakdown(623)).unwrap();
+        drop(store);
+        assert!(summary_nodes(&tree).is_empty(), "{:#?}", tree.nodes);
+        let late = tree.nodes.iter().find(|n| n.id.starts_with("msg:5:")).unwrap();
+        assert_eq!((late.category_id.as_str(), late.parent_id.as_deref()), ("conversation", Some("turn:1")));
     }
 
     const OSC52: &str = "\x1b]52;c;QUJD\x07";

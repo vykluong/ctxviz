@@ -48,6 +48,30 @@ Blobs: the root blob named by `latestRootBlobIdHex` is protobuf with the same la
 
 `meta.json` also carries a `latestRootBlobIdHex`, which matched the manifest once the session was idle. ctxviz uses only the manifest.
 
+### Compaction summary message
+
+After `/compact`, Grok replaces the message list with the system prompt, the context message (`<user_info>` and the sections), and one summary message. The summary carries no tag and no field of its own. It is recognized by its text, so the match is kept narrow. ctxviz files a message under Summarized conversation, the category of Grok's own breakdown, only when all of these hold:
+
+1. the session is a Grok session (a Cursor chat is never reclassified, so its output still matches the Python reference);
+2. the latest root's breakdown has more than 0 tokens under `summarized_conversation`;
+3. the message's `role` is `user`;
+4. its `content` is a plain JSON string, not a list of parts;
+5. the string starts with exactly `[Previous conversation summary]: ` (33 characters, case-sensitive, with the trailing space, at offset 0, nothing trimmed);
+6. it comes before the first user query, that is, before any `user` message containing `<user_query>`.
+
+The whole string becomes one "Compaction summary" node under Summarized conversation, and no rules, skills, or other sections are carved out of it. A message that fails any check stays in the Conversation as before. The constants are `GROK_SUMMARY_PREFIX` in `ctxviz/src/model/categories.rs` and `is_grok_summary` in `ctxviz/src/model/tree.rs`.
+
+Observed (Grok Build 2.0.9, two compacted sessions, both by a manual `/compact`): the summary was the third message, `{"role":"user","content":"[Previous conversation summary]: Summary:..."}`, right after the context message, and later prompts were appended after it. A typed prompt was stored as a list with one text part, `<timestamp>...</timestamp>` followed by `<user_query>...</user_query>`, so text the user types cannot take the summary's shape. In one session the latest root's breakdown had 623 tokens under `summarized_conversation` for a summary of 2,271 characters. In the other, every root written after the compaction (including those of the next turn) still carried the breakdown from before it, with 0 summary tokens; that is why check 2 exists, since the category would otherwise show 0 with the summary under it, and the snapshot text hides a category of 0.
+
+Unverified:
+
+- The prefix and shape for an automatic compaction (at the context threshold), for a headless session, and for any Grok version other than 2.0.9.
+- Whether a second compaction replaces the first summary or adds another one. Every message that passes the checks is filed as a summary.
+- Whether the prefix is localized or configurable.
+- When exactly Grok refreshes the breakdown after a compaction.
+
+If Grok changes any of this, the summary simply shows under Conversation again; nothing fails.
+
 ## Opening the store
 
 `GrokStore::open` opens the database the same way as a Cursor store: `SQLITE_OPEN_READ_ONLY`, no mutex, a 50 ms busy timeout, `SQLITE_DBCONFIG_DEFENSIVE`, `trusted_schema=OFF`, and `query_only=1`. The open fails unless `ItemTable` and `cursorDiskKV` are real tables. The main file is never written.

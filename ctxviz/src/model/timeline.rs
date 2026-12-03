@@ -48,7 +48,7 @@ use std::path::{Path, PathBuf};
 pub const CACHE_VERSION: u32 = 1;
 
 /// Category id whose growth marks a compaction.
-pub const SUMMARY_CATEGORY: &str = "summarized_conversation";
+pub use crate::model::categories::SUMMARY_CATEGORY;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checkpoint {
