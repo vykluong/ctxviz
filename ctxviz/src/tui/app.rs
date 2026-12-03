@@ -682,6 +682,7 @@ pub(crate) mod tests {
     pub(crate) fn snapshot(tree: Tree) -> Snapshot {
         Snapshot {
             store: PathBuf::from("/tmp/store.db"),
+            source: crate::source::SourceKind::Cursor,
             agent_id: Some("a".into()),
             name: Some("Test chat".into()),
             root_blob_id: Some("r".into()),

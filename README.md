@@ -170,6 +170,8 @@ ctxviz snapshot --json | jq .percent
 ctxviz snapshot --json | jq '.breakdown[] | [.label, .estimatedTokens]'
 ```
 
+The JSON from `snapshot --json` and `watch --json` has `"source": "grok"` for a Grok session. A Cursor chat has no `source` key, so its JSON still matches the Python reference.
+
 `snapshot` and `watch` take the same `--theme` and `--theme-file` flags as the status line (see [Themes](#themes)). They color only on a terminal unless you pass a theme explicitly, so piped output stays plain.
 
 If you see `no Grok session for workspace <dir>`, no session recorded that exact directory as its workspace. The error says when sessions exist in a parent or subdirectory. Pass `--latest` or `--cwd`, or start `grok` there first. See [Choosing which session to read](#choosing-which-session-to-read).

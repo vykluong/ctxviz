@@ -83,7 +83,8 @@ Options:
   default the store in `current.json`; `--focus`; `--theme`/`--theme-file`,
   forwarded to the TUI).
 - `snapshot`: print the context usage report once (`--json`, `--depth N`,
-  default 2, `--theme`/`--theme-file`).
+  default 2, `--theme`/`--theme-file`). The JSON of a Grok session has
+  `"source": "grok"`; a Cursor chat's has no `source` key (oracle parity).
 - `watch`: stream a snapshot on every checkpoint (`--json` for NDJSON,
   `--depth N`, `--interval` seconds, default 0.5, floor 0.1,
   `--theme`/`--theme-file`). Both color only on a terminal unless a theme is

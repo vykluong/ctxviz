@@ -177,6 +177,7 @@ mod tests {
         let c = |id: &str, t| BreakdownEntry { id: id.into(), label: id.into(), estimated_tokens: t };
         Snapshot {
             store: "store.db".into(),
+            source: crate::source::SourceKind::Cursor,
             agent_id: Some("a".into()),
             name: Some("Chat".into()),
             root_blob_id: None,

@@ -146,6 +146,7 @@ fn hostile_snapshot(tree: Tree) -> Snapshot {
     let hostile_id = format!("id{CSI8}{OSC52}");
     Snapshot {
         store: PathBuf::from(format!("/tmp/{OSC52}/store.db")),
+        source: ctxviz::source::SourceKind::Cursor,
         agent_id: Some(format!("agent{CSI8}")),
         name: Some(format!("chat {}", all())),
         root_blob_id: Some("r".into()),

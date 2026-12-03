@@ -22,6 +22,7 @@ Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is depreca
 - `current.json` records `source` and `grok_dir` for a Grok session. Files written for Cursor sessions are unchanged.
 - `ctxviz open` forwards `CTXVIZ_GROK_DIR` to the Kitty split when the Grok home was set explicitly.
 - The Context Explorer files Grok's `<dynamic_tools>` section (the MCP namespaces) under MCP & dynamic tools, as Grok's own breakdown does, instead of under the Conversation's first context message. Cursor chats keep the Python reference's attribution.
+- `snapshot --json` and `watch --json` include `"source": "grok"` for a Grok session. Cursor JSON is unchanged (no `source` key), so it still matches the Python reference.
 
 ### Changed
 

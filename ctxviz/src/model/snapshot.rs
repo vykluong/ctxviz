@@ -3,7 +3,7 @@
 use crate::model::breakdown::BreakdownEntry;
 use crate::model::timeline::Timeline;
 use crate::model::tree::{self, Tree};
-use crate::source::{SessionHead, SessionRef};
+use crate::source::{SessionHead, SessionRef, SourceKind};
 use crate::store::MetaRow;
 use crate::text::sanitize_single_line;
 use anyhow::Result;
@@ -20,6 +20,8 @@ pub struct SnapshotOptions {
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub store: PathBuf,
+    /// Which agent wrote the session.
+    pub source: SourceKind,
     pub agent_id: Option<String>,
     pub name: Option<String>,
     pub root_blob_id: Option<String>,
@@ -74,6 +76,7 @@ impl Snapshot {
         let meta = display_meta(meta);
         Ok(Some(Snapshot {
             store: session.path().to_path_buf(),
+            source: session.kind(),
             agent_id: clean(&meta.agent_id),
             name: meta.name.clone(),
             root_blob_id: meta.latest_root_blob_id.clone(),

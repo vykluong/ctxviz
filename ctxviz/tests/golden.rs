@@ -108,7 +108,7 @@ fn synthetic_snapshot_shape_and_totals() {
     let mut want_keys =
         vec!["store", "agentId", "name", "rootBlobId", "usedTokens", "maxTokens", "percent", "breakdown", "tree"];
     want_keys.sort_unstable();
-    assert_eq!(keys, want_keys, "top-level keys (no timeline without the option)");
+    assert_eq!(keys, want_keys, "top-level keys (no timeline without the option, no source for Cursor)");
 
     assert_eq!(got["store"], json!(fx.path.to_string_lossy()));
     assert_eq!(got["agentId"], json!(synthetic::AGENT_ID));

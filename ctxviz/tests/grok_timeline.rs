@@ -262,6 +262,8 @@ fn snapshot_with_hostile_messages_and_bad_sidecars_stays_clean() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(all_clean(&v), "{v}");
+    // Additive key, Grok only: Cursor JSON stays byte-equal to the oracle.
+    assert_eq!(v["source"], "grok");
     let tl: Timeline = serde_json::from_value(v["timeline"].clone()).unwrap();
     // Malformed usage.json: the root series, not a failed snapshot.
     assert_eq!(series(&tl), SEGMENTS);
