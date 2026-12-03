@@ -1,6 +1,6 @@
 # Grok Build session store format
 
-This page describes the parts of the Grok Build TUI session store that `ctxviz` reads, for a maintainer who has to update the reader when Grok changes. The format is undocumented. Everything here was observed with Grok Build 2.0.9 (one captured session, compacted and resumed) or is what the code in `ctxviz/src/source/grok.rs`, `ctxviz/src/model/timeline.rs`, and `ctxviz/src/commands/mod.rs` does. Points that were inferred rather than observed are marked as such. When the store changes, `ctxviz doctor` shows what it looks like now.
+This page describes the parts of the Grok Build TUI session store that `ctxviz` reads, for a maintainer who has to update the reader when Grok changes. The format is undocumented. Everything here was observed with Grok Build 2.0.9 (one captured session, compacted and resumed) or is what the code in `ctxviz/src/source/grok.rs`, `ctxviz/src/model/timeline.rs`, `ctxviz/src/commands/mod.rs`, `ctxviz/src/commands/statusline.rs`, and `ctxviz/src/render/statusline.rs` does. Points that were inferred rather than observed are marked as such. When the store changes, `ctxviz doctor` shows what it looks like now.
 
 All ids, paths, and values below are placeholders.
 
@@ -60,7 +60,7 @@ The capture confirmed the problem this solves: opening the live file with `?mode
 
 ## Sidecars
 
-Each sidecar is opened once with no-follow and non-blocking flags, and the checks run on the open handle. A symlink, a FIFO, a directory, an unreadable file, or a file over the cap is treated as missing. A missing or bad sidecar never fails a command; it only degrades selection or the timeline.
+Each sidecar is opened once with no-follow and non-blocking flags, and the checks run on the open handle. A FIFO, a directory, an unreadable file, or a file over the cap is treated as missing. A symlink is treated as missing only where ctxviz defines `O_NOFOLLOW` for the platform (macOS and the other non-Linux Unix targets, and Linux on x86, x86_64, riscv64, s390x, arm, aarch64, powerpc, and powerpc64); on another Linux architecture the flag is left out, so a symlink to a regular file within the cap is followed and read. A missing or bad sidecar never fails a command; it only degrades selection or the timeline.
 
 ### meta.json (cap 64 KiB)
 
@@ -88,14 +88,14 @@ Other keys seen (`schemaVersion`, `sessionId`, `origin`, `createdAtMs`, `title`,
 
 | Field | Type | Use |
 | --- | --- | --- |
-| `turns[].turnNumber` | integer | display; entries without one are skipped |
+| `turns[].turnNumber` | integer | display; entries without one, or with a value that is not a non-negative integer, are skipped |
 | `turns[].turnId` | string | matched against `grok-compactions`; kept only if it is a valid id |
-| `turns[].endedAt` | RFC 3339 string with `Z` or `+hh:mm` | ordering and display |
+| `turns[].endedAt` | RFC 3339 string with `Z`, `z`, `+hh:mm`, or `-hh:mm`, and `T`, `t`, or a space between date and time | ordering and display |
 | `turns[].inputTokens`, `outputTokens`, `modelCalls` | integers | alignment; size estimate when roots have no usage |
 | `session.turnCount` | integer | completeness check |
 
 - Missing, oversized, not JSON, or without a `turns` array: no turns.
-- A numeric field of the wrong type counts as 0.
+- A wrong-typed `inputTokens`, `outputTokens`, or `modelCalls` counts as 0, and a wrong-typed `session.turnCount` is ignored. A wrong-typed `turnNumber` skips the entry, which makes the list incomplete.
 - File order is kept. When every entry has an `endedAt`, entries are stably sorted by it. Turn numbers are never used to order or merge entries. A repeated `turnId` keeps its last entry. Only the last 10,000 turns are kept.
 - The list is complete only when no entry was skipped or cut, numbers start at 0 or 1 and grow by exactly one from entry to entry in the final order (a gap, repeat, or restart makes it incomplete), and `session.turnCount` (when present) equals the entry count. Only a complete list is aligned to roots.
 
@@ -107,7 +107,7 @@ Plain text, one turn id per line, the ids of compaction turns. Lines that are no
 
 ## Status line payload
 
-A payload is treated as Grok when it has `schema_version` (observed as the integer 1), unless `--source` or `CTXVIZ_SOURCE` says otherwise. `transcript_path` is absent from Grok 2.0.9 payloads, but Cursor sends it too, so it is not used as a signal. A Grok payload never makes ctxviz search the Cursor chat dirs.
+A payload is treated as Grok when its `schema_version` is a non-negative integer (observed as 1; a value of another type, such as a string or a negative number, is ignored and the payload counts as Cursor), unless `--source` or `CTXVIZ_SOURCE` says otherwise. `transcript_path` is absent from Grok 2.0.9 payloads, but Cursor sends it too, so it is not used as a signal. A Grok payload never makes ctxviz search the Cursor chat dirs.
 
 Fields ctxviz uses from a Grok payload:
 
@@ -125,13 +125,13 @@ When the store has a root with token details, the row uses the root's used token
 
 ## Timeline
 
-Grok writes a new root per step, with the same usage and a growing message list, so the raw root series repeats each model call. Roots carry no turn id and no time of their own (field 26 is the session's creation time), so roots and turns are matched by count and then checked against each turn's token totals.
+Grok is assumed to write a new root per step, with the same usage and a growing message list, so the raw root series repeats each model call (unverified: this is the code's model of the store, see [Known gaps](#known-gaps-and-unverified-points)). Roots carry no turn id and no time of their own (field 26 is the session's creation time), so roots and turns are matched by count and then checked against each turn's token totals.
 
 1. The raw scan (cached per session in the state dir) skips roots without usage and roots whose (message count, used tokens) pair was already seen, as for Cursor.
 2. `grok_segments` collapses that into one segment per model call: a run of roots with the same used tokens and no drop in message count becomes its last root. A drop in message count starts a new segment flagged as a compaction (`/compact` replaces the history while usage stays; this is the code's model of compaction, and the capture showed usage staying at about the same size after `/compact`).
 3. `align_turns` matches complete `usage.json` turns to segments, oldest first. A compaction turn (its id is in `grok-compactions`) takes one compaction segment. Any other turn takes one segment per model call, none of them a compaction, and its `inputTokens + outputTokens` must equal the sum of those segments' used tokens exactly (the rule in force; there is no tolerance). The capture is why: a root's used tokens were its own call's input plus output. Turn 1 (one call) recorded 29462 + 296 = 29758, the root's used tokens; turn 4 recorded 30147 + 138 = 30285, likewise; turn 2 (two calls) recorded 59787 + 145 = 59932 = 29914 + 30018, its two segments. The check catches merged segments whose counts cancel out (two equal-usage calls merged into one segment, with the next turn's segment taken in its place), because the merged call is missing from the sum. A compaction turn records zero tokens and is not checked. A turn with no calls that is not a compaction takes none. The first segment cannot be flagged (no earlier root), so a compaction turn there is taken on the turn's word. The match is accepted only when every segment is used, except at most one trailing segment (a turn still running), which is kept as is. Each accepted checkpoint carries its turn number and end time.
 
-Fallbacks: when the match fails, `usage.json` is missing, malformed, or incomplete, or the cache was trimmed, the collapsed segment series is shown, with compactions from message-count drops. When no root carries usage at all, checkpoints are built from `usage.json` alone: input plus output divided by model calls (exact for a one-call turn, an estimate otherwise), a compaction turn keeps the previous size, and there are no categories.
+Fallbacks: when the match fails, `usage.json` is missing, malformed, or incomplete, or the cache was trimmed, the collapsed segment series is shown, with compactions from message-count drops. When no root carries usage at all, checkpoints are built from `usage.json` alone: input plus output divided by model calls (exact for a one-call turn, an estimate otherwise), a compaction turn with `modelCalls` 0 keeps the previous size (a compaction turn with calls is sized like any other turn), another turn with no calls is skipped, and there are no categories.
 
 ## Session selection
 
