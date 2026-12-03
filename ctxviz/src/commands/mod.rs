@@ -94,7 +94,9 @@ struct Candidate {
 ///   `meta.json` is the same dir (compared canonicalized); a Cursor chat when
 ///   it lives under the project hash of `cwd`. Only the exact dir counts, not
 ///   a parent or child, as in the Cursor CLI's own layout. When nothing
-///   matches, the error names the workspace and suggests `--latest`.
+///   matches, the error names the workspace and suggests `--latest`, and
+///   says how many Grok sessions belong to a parent or subdirectory of it
+///   (and the nearest such dir).
 ///
 /// `source` limits every case to that source. Ranking: for Grok the latest
 /// of `updatedAtMs` and the file times (see [`grok_rank_time`]), for Cursor
@@ -116,14 +118,18 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
 
     let mut found: Vec<Candidate> = Vec::new();
     let mut grok_total = 0;
+    let mut nearby = Nearby::default();
     if allows(SourceKind::Grok) {
         if let Some(home) = &grok_home {
-            let (c, total) = grok_candidates(home, ws.as_ref());
-            found.extend(c);
-            grok_total = total;
+            let scan = grok_candidates(home, ws.as_ref());
+            found.extend(scan.candidates);
+            grok_total = scan.total;
+            nearby = scan.nearby;
         }
     }
     let mut cursor_msg = None;
+    // `no_workspace_chats` already suggests --cwd and --latest.
+    let mut cursor_suggests_latest = false;
     if allows(SourceKind::Cursor) {
         match store::try_chats_dir() {
             Ok(chats) => {
@@ -136,6 +142,7 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
                     path: p,
                     grok: false,
                 }));
+                cursor_suggests_latest = ws.is_some();
                 cursor_msg = Some(match &ws {
                     Some(_) => store::no_workspace_chats(&chats, sel.cwd),
                     None => format!("no cursor-agent chats in {}", chats.display()),
@@ -159,8 +166,16 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
         _ if grok_home.is_some() || sel.source == Some(SourceKind::Grok) => Some(no_grok_sessions(&grok_dir)),
         _ => None,
     };
-    let mut parts: Vec<String> = [grok_msg, cursor_msg].into_iter().flatten().collect();
-    if ws.is_some() && grok_home.is_some() && allows(SourceKind::Grok) {
+    let nearby_msg = nearby.nearest.map(|(_, dir)| {
+        let n = nearby.count;
+        format!(
+            "{n} Grok session{} in a parent or subdirectory of the workspace, nearest {}; cd there or pass --cwd",
+            if n == 1 { " is" } else { "s are" },
+            text::sanitize_single_line(&dir.to_string_lossy())
+        )
+    });
+    let mut parts: Vec<String> = [grok_msg, nearby_msg, cursor_msg].into_iter().flatten().collect();
+    if ws.is_some() && grok_home.is_some() && allows(SourceKind::Grok) && !cursor_suggests_latest {
         parts.push("pass --latest for the newest session of any workspace".into());
     }
     anyhow::bail!("{}", parts.join("; "))
@@ -265,6 +280,21 @@ impl Workspace {
         Workspace { abs: store::abspath(dir), canon: std::fs::canonicalize(dir).ok() }
     }
 
+    /// How many path components `p` (as recorded, made absolute) is above or
+    /// below this dir, or `None` when it is neither a parent nor a child. Only
+    /// the recorded and canonical forms are compared, with no file system
+    /// lookups per path.
+    fn distance(&self, p: &Path) -> Option<usize> {
+        let p = store::abspath(p);
+        let n = p.components().count();
+        [Some(&self.abs), self.canon.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|w| **w != p && (p.starts_with(w) || w.starts_with(&p)))
+            .map(|w| w.components().count().abs_diff(n))
+            .min()
+    }
+
     /// Whether `p` names this dir, exactly (canonicalized when it exists).
     fn is(&self, p: &Path) -> bool {
         if store::abspath(p) == self.abs || self.canon.as_deref() == Some(p) {
@@ -274,27 +304,54 @@ impl Workspace {
     }
 }
 
-/// Grok sessions under `grok_dir` (only those of `ws` when given), and how
-/// many sessions there are in all. A dir without `session.sqlite` is skipped.
-fn grok_candidates(grok_dir: &Path, ws: Option<&Workspace>) -> (Vec<Candidate>, usize) {
-    let Ok(rd) = std::fs::read_dir(grok::sessions_dir(grok_dir)) else { return (Vec::new(), 0) };
-    let mut total = 0;
-    let mut out = Vec::new();
+/// Grok sessions whose workspace is a parent or subdirectory of the
+/// requested one, for the "nothing found" error.
+#[derive(Default)]
+struct Nearby {
+    count: usize,
+    /// The recorded workspace path fewest components away, with that count.
+    nearest: Option<(usize, PathBuf)>,
+}
+
+/// What one pass over the Grok sessions dir finds.
+#[derive(Default)]
+struct GrokScan {
+    /// Sessions of the workspace (all sessions without one).
+    candidates: Vec<Candidate>,
+    /// Sessions in all.
+    total: usize,
+    nearby: Nearby,
+}
+
+/// Grok sessions under `grok_dir` (only those of `ws` when given), how many
+/// sessions there are in all, and which other sessions are near `ws`. A dir
+/// without `session.sqlite` is skipped.
+fn grok_candidates(grok_dir: &Path, ws: Option<&Workspace>) -> GrokScan {
+    let mut scan = GrokScan::default();
+    let Ok(rd) = std::fs::read_dir(grok::sessions_dir(grok_dir)) else { return scan };
     for dir in rd.filter_map(|e| e.ok()).map(|e| e.path()) {
         let db = dir.join(grok::SESSION_DB);
         if !db.is_file() {
             continue;
         }
-        total += 1;
+        scan.total += 1;
         let meta = grok::read_session_meta(&dir);
         if let Some(ws) = ws {
-            if !meta.as_ref().is_some_and(|m| m.workspace_paths.iter().any(|p| ws.is(p))) {
+            let paths = meta.as_ref().map_or(&[][..], |m| &m.workspace_paths[..]);
+            if !paths.iter().any(|p| ws.is(p)) {
+                let near = paths.iter().filter_map(|p| Some((ws.distance(p)?, p))).min_by_key(|(d, _)| *d);
+                if let Some((d, p)) = near {
+                    scan.nearby.count += 1;
+                    if scan.nearby.nearest.as_ref().is_none_or(|(best, _)| d < *best) {
+                        scan.nearby.nearest = Some((d, p.clone()));
+                    }
+                }
                 continue;
             }
         }
-        out.push(Candidate { time: grok_rank_time(&db, meta.as_ref()), path: db, grok: true });
+        scan.candidates.push(Candidate { time: grok_rank_time(&db, meta.as_ref()), path: db, grok: true });
     }
-    (out, total)
+    scan
 }
 
 /// When a Grok session was last written: the latest of `updatedAtMs` from its
@@ -312,7 +369,7 @@ fn grok_rank_time(db: &Path, meta: Option<&grok::SessionMeta>) -> Option<SystemT
 
 /// The most recently written Grok session under `grok_dir`, of any workspace.
 pub fn newest_grok_session(grok_dir: &Path) -> Option<PathBuf> {
-    grok_candidates(grok_dir, None).0.into_iter().max_by_key(|c| c.time).map(|c| c.path)
+    grok_candidates(grok_dir, None).candidates.into_iter().max_by_key(|c| c.time).map(|c| c.path)
 }
 
 /// Theme selection shared by statusline, tui, notify-test, snapshot, watch

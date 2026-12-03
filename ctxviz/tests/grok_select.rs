@@ -186,7 +186,8 @@ fn cursor_only_user_without_grok_home() {
     let other = h.home.join("other");
     std::fs::create_dir_all(&other).unwrap();
     let err = h.snapshot(&["--cwd", other.to_str().unwrap()], &[]).unwrap_err();
-    assert!(err.contains("no cursor-agent chats for") && err.contains("--latest") && !err.contains("Grok"), "{err}");
+    assert!(err.contains("no cursor-agent chats for") && !err.contains("Grok"), "{err}");
+    assert_eq!(err.matches("--latest").count(), 1, "{err}");
     // A Cursor resolution error is surfaced, not swallowed.
     let bad = [("CURSOR_CONFIG_DIR", "relative/dir")];
     for args in [&[][..], &["--latest"], &["--chat", CURSOR]] {
@@ -211,11 +212,23 @@ fn grok_session_of_another_workspace_is_not_chosen() {
     std::fs::remove_file(&c).unwrap();
     let err = h.snapshot(&[], &[]).unwrap_err();
     assert!(err.contains("no Grok session for workspace") && err.contains(h.home.to_str().unwrap()), "{err}");
-    assert!(err.contains("--latest"), "{err}");
-    // A parent of the session's workspace does not count either.
-    write_grok_meta(&g, &grok_meta(GROK, &elsewhere.join("child"), None));
-    std::fs::create_dir_all(elsewhere.join("child")).unwrap();
-    assert!(h.snapshot(&["--cwd", elsewhere.to_str().unwrap()], &[]).is_err());
+    assert_eq!(err.matches("--latest").count(), 1, "{err}");
+    // It points at the session in a subdirectory.
+    let hint =
+        format!("1 Grok session is in a parent or subdirectory of the workspace, nearest {}", elsewhere.display());
+    assert!(err.contains(&hint), "{err}");
+    // A parent of the session's workspace does not count either, but is hinted.
+    let child = elsewhere.join("child");
+    write_grok_meta(&g, &grok_meta(GROK, &child, None));
+    std::fs::create_dir_all(child.join("sub")).unwrap();
+    let err = h.snapshot(&["--cwd", elsewhere.to_str().unwrap()], &[]).unwrap_err();
+    assert!(err.contains(&format!("nearest {}; cd there or pass --cwd", child.display())), "{err}");
+    // Nor does a subdirectory of it.
+    let err = h.snapshot(&["--cwd", child.join("sub").to_str().unwrap()], &[]).unwrap_err();
+    assert!(err.contains(&format!("nearest {};", child.display())), "{err}");
+    // An unrelated workspace gets no hint.
+    let err = h.snapshot(&["--cwd", h.state.to_str().unwrap()], &[]).unwrap_err();
+    assert!(!err.contains("parent or subdirectory"), "{err}");
     // A symlinked spelling of the workspace matches.
     let link = h.home.join("link");
     std::os::unix::fs::symlink(elsewhere.join("child"), &link).unwrap();
