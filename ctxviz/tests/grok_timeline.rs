@@ -749,6 +749,42 @@ fn a_grok_status_line_with_xdg_mirrors_current_json() {
 }
 
 #[test]
+fn a_grok_status_line_with_a_cursor_dir_variable_mirrors_current_json() {
+    // The shell profile exports CTXVIZ_CURSOR_DIR (or CURSOR_CONFIG_DIR), so
+    // the status line's state dir is under that dir. A `kitty.conf` background
+    // launch of `open` sees neither variable and would follow the old
+    // current.json in ~/.cursor/ctxviz, so the Grok session replaces it.
+    for var in ["CTXVIZ_CURSOR_DIR", "CURSOR_CONFIG_DIR"] {
+        let root = TempDir::new("grok-tl-var-mirror");
+        let home = root.join("home");
+        let b = grok_turns_session(&home.join(".grok"));
+        b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
+        b.finish();
+        let mirror = home.join(".cursor/ctxviz");
+        std::fs::create_dir_all(&mirror).unwrap();
+        let stale = serde_json::json!({"session_id": "old-cursor-chat", "kitty_window_id": "2", "ts": 1});
+        std::fs::write(mirror.join("current.json"), stale.to_string()).unwrap();
+        let cli = root.join("cursor-cli/.cursor");
+        let out = run_with(&root, &[(var, &cli)], &grok_payload());
+        assert!(out.status.success(), "{var}: {}", String::from_utf8_lossy(&out.stderr));
+        let written = std::fs::read(cli.join("ctxviz/current.json")).unwrap();
+        assert!(String::from_utf8_lossy(&written).contains(st::SESSION_ID), "{var}");
+        assert_eq!(std::fs::read(mirror.join("current.json")).unwrap(), written, "{var}");
+        // Only current.json is mirrored; the other state files stay put.
+        assert!(cli.join(format!("ctxviz/{}.json", st::SESSION_ID)).is_file(), "{var}");
+        assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 1, "{var}");
+
+        // CTXVIZ_STATE_DIR is absolute: nothing is mirrored.
+        std::fs::write(mirror.join("current.json"), stale.to_string()).unwrap();
+        let state = root.join("state");
+        let out = run_with(&root, &[(var, &cli), ("CTXVIZ_STATE_DIR", &state)], &grok_payload());
+        assert!(out.status.success(), "{var}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(state.join("current.json").is_file(), "{var}");
+        assert_eq!(std::fs::read(mirror.join("current.json")).unwrap(), stale.to_string().into_bytes(), "{var}");
+    }
+}
+
+#[test]
 fn a_read_only_state_dir_skips_the_trend() {
     use std::os::unix::fs::PermissionsExt;
     let root = TempDir::new("grok-tl-read-only");

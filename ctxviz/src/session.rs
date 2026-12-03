@@ -12,13 +12,13 @@
 //! [`resolve_state_dir`]), the hardened atomic writer every state file
 //! goes through, and the sweep of stale temp files.
 //!
-//! The state dir depends on the environment (`$XDG_CONFIG_HOME` picks the
-//! Cursor dir), and the status line, the shell, and a Kitty-launched
-//! `ctxviz open` do not always share one. So `current.json` is read from
-//! every candidate state dir ([`candidate_state_dirs`]), freshest first
-//! ([`freshest_current`]), and a Grok session writes a second copy when its
-//! state dir exists only because of `$XDG_CONFIG_HOME`
-//! ([`current_mirror_dir`]). `$CTXVIZ_STATE_DIR` turns both off.
+//! The state dir depends on the environment (`$CTXVIZ_CURSOR_DIR`,
+//! `$CURSOR_CONFIG_DIR`, and `$XDG_CONFIG_HOME` pick the Cursor dir), and the
+//! status line, the shell, and a Kitty-launched `ctxviz open` do not always
+//! share one. So `current.json` is read from every candidate state dir
+//! ([`candidate_state_dirs`]), freshest first ([`freshest_current`]), and a
+//! Grok session writes a second copy when one of those variables chose its
+//! state dir ([`current_mirror_dir`]). `$CTXVIZ_STATE_DIR` turns both off.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -193,16 +193,18 @@ pub fn current_mirror_dir() -> Option<PathBuf> {
 
 /// [`current_mirror_dir`] over explicit inputs, for tests.
 ///
-/// A reader without `$XDG_CONFIG_HOME` cannot know `$XDG_CONFIG_HOME/cursor`,
-/// so when the state dir is `$XDG_CONFIG_HOME/cursor/ctxviz` (that Cursor dir
-/// exists and no other variable overrides it), the mirror is the state dir
-/// the same environment minus `$XDG_CONFIG_HOME` resolves to:
-/// `~/.cursor/ctxviz` when `~/.cursor` exists, else `<grok home>/ctxviz` when
-/// the Grok home exists. `None` in every other case: with `$CTXVIZ_STATE_DIR`
-/// set, when the state dir does not come from `$XDG_CONFIG_HOME` (the
-/// reader's candidates already include it), when neither base dir exists
-/// (the mirror never creates `~/.cursor` or a Grok home), or when the mirror
-/// would be the state dir itself.
+/// A reader that lacks the variable that chose the writer's Cursor dir cannot
+/// know that dir: a `kitty.conf` background launch of `ctxviz open` sees
+/// neither `$CTXVIZ_CURSOR_DIR` or `$CURSOR_CONFIG_DIR` exported in a shell
+/// profile, nor `$XDG_CONFIG_HOME`. So when a variable chose the Cursor dir
+/// the state dir is under, the mirror is the state dir an environment with
+/// none of them resolves to: `~/.cursor/ctxviz` when `~/.cursor` exists, else
+/// `<grok home>/ctxviz` when the Grok home exists. Both are among every
+/// reader's candidates. `None` in every other case: with `$CTXVIZ_STATE_DIR`
+/// set, when no variable chose the Cursor dir, when `$XDG_CONFIG_HOME/cursor`
+/// does not exist (the state dir is then not under it), when neither base dir
+/// exists (the mirror never creates `~/.cursor` or a Grok home), or when the
+/// mirror would be the state dir itself.
 pub fn resolve_current_mirror_dir(
     state_env: Option<std::ffi::OsString>,
     cursor: Result<(PathBuf, crate::store::CursorDirSource)>,
@@ -214,7 +216,13 @@ pub fn resolve_current_mirror_dir(
         return None;
     }
     let (cursor, source) = cursor.ok()?;
-    if source != crate::store::CursorDirSource::XdgConfigHome || !is_dir(&cursor) {
+    use crate::store::CursorDirSource;
+    let from_variable = match source {
+        CursorDirSource::CtxvizEnv | CursorDirSource::ConfigDirEnv => true,
+        CursorDirSource::XdgConfigHome => is_dir(&cursor),
+        CursorDirSource::Home => false,
+    };
+    if !from_variable {
         return None;
     }
     let home_cursor = home().ok().map(|h| h.join(".cursor")).filter(|d| is_dir(d));
@@ -775,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn current_mirror_dir_only_for_an_xdg_state_dir() {
+    fn current_mirror_dir_only_for_a_variable_chosen_state_dir() {
         use crate::store::CursorDirSource;
         let root = crate::test_support::TempDir::new("session-mirror");
         let (xdg, home, grok) = (root.join("xdg/cursor"), root.join("home"), root.join("home/.grok"));
@@ -798,11 +806,18 @@ mod tests {
         assert_eq!(mirror(None, &xdg, x), Some(grok.join("ctxviz")));
         std::fs::create_dir_all(home.join(".cursor")).unwrap();
         assert_eq!(mirror(None, &xdg, x), Some(home.join(".cursor/ctxviz")));
-        // Never with CTXVIZ_STATE_DIR, nor for a dir another variable chose.
+        // Never with CTXVIZ_STATE_DIR, nor for the ~/.cursor default.
         assert_eq!(mirror(Some("/state"), &xdg, x), None);
         assert_eq!(mirror(Some(""), &xdg, x), Some(home.join(".cursor/ctxviz")));
-        for source in [CursorDirSource::CtxvizEnv, CursorDirSource::ConfigDirEnv, CursorDirSource::Home] {
-            assert_eq!(mirror(None, &xdg, source), None, "{source}");
+        assert_eq!(mirror(None, &xdg, CursorDirSource::Home), None);
+        // A dir chosen by a Cursor variable is mirrored too, existing or not:
+        // a reader started by Kitty does not see a shell profile's exports.
+        let cli = root.join("cursor-cli/.cursor");
+        for source in [CursorDirSource::CtxvizEnv, CursorDirSource::ConfigDirEnv] {
+            assert_eq!(mirror(None, &cli, source), Some(home.join(".cursor/ctxviz")), "{source}");
+            assert_eq!(mirror(Some("/state"), &cli, source), None, "{source}");
+            // The variable pointing at ~/.cursor itself: nothing to mirror.
+            assert_eq!(mirror(None, &home.join(".cursor"), source), None, "{source}");
         }
         // XDG_CONFIG_HOME pointing at the home itself: nothing to mirror.
         assert_eq!(mirror(None, &home.join(".cursor"), x), None);

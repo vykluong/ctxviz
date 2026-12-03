@@ -145,9 +145,12 @@ below. New directories are created with mode 0700 and files with mode 0600.
   (`session::candidate_state_dirs`: the resolved dir, `ctxviz/` in every
   candidate cursor dir, `<grok home>/ctxviz`), because `XDG_CONFIG_HOME`
   may be set for the reader and not the writer. For the opposite case a
-  Grok session whose state dir is `$XDG_CONFIG_HOME/cursor/ctxviz` is also
-  written to `session::current_mirror_dir` (`~/.cursor/ctxviz` when
-  `~/.cursor` exists, else `<grok home>/ctxviz`). `CTXVIZ_STATE_DIR` turns
+  Grok session whose state dir is under a Cursor dir that a variable chose
+  (`CTXVIZ_CURSOR_DIR`, `CURSOR_CONFIG_DIR`, or an existing
+  `$XDG_CONFIG_HOME/cursor`) is also written to
+  `session::current_mirror_dir` (`~/.cursor/ctxviz` when `~/.cursor`
+  exists, else `<grok home>/ctxviz`), where a reader without those
+  variables looks. `CTXVIZ_STATE_DIR` turns
   both off, and `doctor` reports when several candidates hold a file.
 - `<state dir>/tui.json`: TUI layout remembered across runs (the
   explorer width set with `[`/`]`). `--split` overrides it; a missing or
