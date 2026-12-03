@@ -169,6 +169,303 @@ impl StoreBuilder {
 }
 
 // --------------------------------------------------------------------------
+// Grok session builder
+
+/// Writes a Grok session database at
+/// `<grok dir>/agent-host/sessions/<id>/session.sqlite`: `ItemTable(key,
+/// value)` for the manifest and listing rows, `cursorDiskKV(key, value)` for
+/// blobs under `agentKv:blob:<id>`. Rows get rowids in call order. Every
+/// value is invented; nothing is copied from a real session.
+pub struct GrokSessionBuilder {
+    pub path: PathBuf,
+    conn: Connection,
+}
+
+impl GrokSessionBuilder {
+    /// Create the session dir and database under `grok_dir`.
+    pub fn create(grok_dir: &Path, session_id: &str) -> GrokSessionBuilder {
+        let dir = grok_dir.join("agent-host/sessions").join(session_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        GrokSessionBuilder::create_at(&dir.join("session.sqlite"))
+    }
+
+    /// Create the database at an explicit path.
+    pub fn create_at(path: &Path) -> GrokSessionBuilder {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "pragma journal_mode=WAL; \
+             create table ItemTable(key text unique on conflict replace, value blob); \
+             create table cursorDiskKV(key text unique on conflict replace, value blob);",
+        )
+        .unwrap();
+        GrokSessionBuilder { path: path.to_path_buf(), conn }
+    }
+
+    pub fn blob(&self, id: &str, data: &[u8]) -> &Self {
+        self.conn
+            .execute(
+                "insert into cursorDiskKV(key, value) values (?, ?)",
+                rusqlite::params![format!("agentKv:blob:{id}"), data],
+            )
+            .unwrap();
+        self
+    }
+
+    pub fn item(&self, key: &str, v: &Value) -> &Self {
+        self.conn
+            .execute(
+                "insert into ItemTable(key, value) values (?, ?)",
+                rusqlite::params![key, v.to_string().as_bytes()],
+            )
+            .unwrap();
+        self
+    }
+
+    /// The `agentHost:sessionManifest` row.
+    pub fn manifest(&self, session_id: &str, latest_root: &str) -> &Self {
+        self.item(
+            "agentHost:sessionManifest",
+            &json!({
+                "manifestVersion": 1,
+                "sessionId": session_id,
+                "latestRootBlobIdHex": latest_root,
+                "origin": "host-native",
+                "createdAtMs": synthetic::CREATED_AT,
+            }),
+        )
+    }
+
+    /// Write the `meta.json` sidecar beside the database.
+    pub fn meta_json(&self, v: &Value) -> &Self {
+        write_grok_meta(&self.path, v);
+        self
+    }
+
+    /// Write sidecar `name` beside the database, raw.
+    pub fn sidecar(&self, name: &str, data: &[u8]) -> &Self {
+        std::fs::write(self.path.with_file_name(name), data).unwrap();
+        self
+    }
+
+    /// Write `usage.json` like Grok's: session totals and one entry per turn.
+    pub fn usage_json(&self, turns: &[GrokTurn]) -> &Self {
+        self.sidecar("usage.json", grok_usage_json(turns).to_string().as_bytes())
+    }
+
+    /// Write `grok-compactions`: one turn id per line.
+    pub fn compactions(&self, ids: &[&str]) -> &Self {
+        let mut body = ids.join("\n");
+        body.push('\n');
+        self.sidecar("grok-compactions", body.as_bytes())
+    }
+
+    pub fn finish(self) -> PathBuf {
+        self.path
+    }
+}
+
+/// One `usage.json` turn: number, id, `endedAt`, input and output tokens,
+/// and model calls. A compaction turn has zero tokens and calls.
+#[derive(Debug, Clone, Copy)]
+pub struct GrokTurn {
+    pub number: u64,
+    pub id: &'static str,
+    pub ended_at: &'static str,
+    pub input: u64,
+    pub output: u64,
+    pub calls: u64,
+}
+
+/// A `usage.json` value for `turns`, with Grok's field names.
+pub fn grok_usage_json(turns: &[GrokTurn]) -> Value {
+    let entries: Vec<Value> = turns
+        .iter()
+        .map(|t| {
+            json!({
+                "turnNumber": t.number,
+                "endedAt": t.ended_at,
+                "turnId": t.id,
+                "inputTokens": t.input,
+                "outputTokens": t.output,
+                "cachedReadTokens": 0,
+                "cacheCreationTokens": 0,
+                "reasoningTokens": 0,
+                "totalTokens": t.input + t.output,
+                "modelCalls": t.calls,
+                "turnCount": 1,
+            })
+        })
+        .collect();
+    json!({
+        "sessionId": synthetic_grok::SESSION_ID,
+        "updatedAt": turns.last().map_or("", |t| t.ended_at),
+        "session": {"turnCount": turns.len()},
+        "turns": entries,
+    })
+}
+
+/// Invented values of the synthetic multi-turn Grok session.
+pub mod synthetic_grok_turns {
+    use super::GrokTurn;
+    pub const SESSION_ID: &str = "00000000-beef-4000-8000-0000000071e5";
+    pub const COMPACTION_ID: &str = "00000000-c0c0-4000-8000-000000000003";
+    /// Four turns: one call, two calls, a compaction, one call. Given out of
+    /// order on purpose; end times decide the order.
+    pub const TURNS: [GrokTurn; 4] = [
+        GrokTurn {
+            number: 2,
+            id: "00000000-c0c0-4000-8000-000000000002",
+            ended_at: "2025-01-02T03:04:20.250+00:00",
+            input: 3_260,
+            output: 40,
+            calls: 2,
+        },
+        GrokTurn {
+            number: 1,
+            id: "00000000-c0c0-4000-8000-000000000001",
+            ended_at: "2025-01-02T03:04:05.500+00:00",
+            input: 990,
+            output: 10,
+            calls: 1,
+        },
+        GrokTurn { number: 3, id: COMPACTION_ID, ended_at: "2025-01-02T03:05:00Z", input: 0, output: 0, calls: 0 },
+        GrokTurn {
+            number: 4,
+            id: "00000000-c0c0-4000-8000-000000000004",
+            ended_at: "2025-01-02T03:06:00Z",
+            input: 1_180,
+            output: 20,
+            calls: 1,
+        },
+    ];
+    /// `endedAt` of turns 1..=4 in milliseconds.
+    pub const ENDED_AT_MS: [u64; 4] = [1_735_787_045_500, 1_735_787_060_250, 1_735_787_100_000, 1_735_787_160_000];
+    /// Roots in write order: (message count, used tokens). Several roots per
+    /// model call, a message-count drop at the compaction.
+    pub const ROOTS: [(usize, u64); 9] =
+        [(2, 1000), (3, 1000), (4, 1500), (5, 1500), (6, 1800), (2, 1800), (3, 1800), (4, 1200), (5, 1200)];
+    /// The per-turn series: (turn, used tokens, compaction).
+    pub const SERIES: [(u64, u64, bool); 4] = [(1, 1000, false), (2, 1800, false), (3, 1800, true), (4, 1200, false)];
+    pub const MAX_TOKENS: u64 = 256_000;
+}
+
+/// A Grok session under `grok_dir` with the roots of
+/// [`synthetic_grok_turns::ROOTS`] and no sidecars. Returns the builder, so
+/// tests add the sidecars they need.
+pub fn grok_turns_session(grok_dir: &Path) -> GrokSessionBuilder {
+    use synthetic_grok_turns::*;
+    let b = GrokSessionBuilder::create(grok_dir, SESSION_ID);
+    let cats = [("system_prompt", "System prompt", 600)];
+    let mut latest = String::new();
+    for (i, (msgs, used)) in ROOTS.iter().enumerate() {
+        let ids: Vec<[u8; 32]> = (0..*msgs).map(|m| synthetic::message_id(m as u8 + 1)).collect();
+        let details = Details { used: *used, max: MAX_TOKENS, categories: &cats };
+        latest = hex(&synthetic::root_id(i as u8 + 1, 0));
+        b.blob(&latest, &root_blob(&ids, 0, Some(&details), synthetic::CREATED_AT));
+    }
+    b.manifest(SESSION_ID, &latest);
+    b
+}
+
+/// A Grok session under `grok_dir` with one root per `(message count, used
+/// tokens)` in `roots`, each with `categories`, and no sidecars. Root ids
+/// come from the index, so up to 65536 roots are distinct.
+pub fn grok_roots_session(
+    grok_dir: &Path,
+    roots: &[(usize, u64)],
+    categories: &[(&str, &str, u64)],
+) -> GrokSessionBuilder {
+    use synthetic_grok_turns::*;
+    let b = GrokSessionBuilder::create(grok_dir, SESSION_ID);
+    let mut latest = String::new();
+    for (i, (msgs, used)) in roots.iter().enumerate() {
+        let ids: Vec<[u8; 32]> = (0..*msgs).map(|m| synthetic::message_id((m % 250) as u8 + 1)).collect();
+        let details = Details { used: *used, max: MAX_TOKENS, categories };
+        let mut id = [0xd0; 32];
+        id[30..].copy_from_slice(&(i as u16).to_be_bytes());
+        latest = hex(&id);
+        b.blob(&latest, &root_blob(&ids, 0, Some(&details), synthetic::CREATED_AT));
+    }
+    b.manifest(SESSION_ID, &latest);
+    b
+}
+
+/// A `usage.json` value from `(turn number, turn id, endedAt, model calls,
+/// input plus output tokens)` entries, in the given order, with
+/// `session.turnCount` when given.
+pub fn grok_usage_entries(entries: &[(u64, String, String, u64, u64)], turn_count: Option<usize>) -> Value {
+    let turns: Vec<Value> = entries
+        .iter()
+        .map(|(n, id, ended, calls, total)| {
+            let output = (10 * calls).min(*total);
+            json!({"turnNumber": n, "turnId": id, "endedAt": ended, "inputTokens": total - output,
+                   "outputTokens": output, "modelCalls": calls, "turnCount": 1})
+        })
+        .collect();
+    let mut v = json!({"sessionId": synthetic_grok_turns::SESSION_ID, "turns": turns});
+    if let Some(c) = turn_count {
+        v["session"] = json!({"turnCount": c});
+    }
+    v
+}
+
+/// Write `v` as the `meta.json` beside the Grok session database `db`.
+pub fn write_grok_meta(db: &Path, v: &Value) {
+    std::fs::write(db.with_file_name("meta.json"), v.to_string()).unwrap();
+}
+
+/// A `meta.json` like Grok's for a session of `workspace`, with
+/// `updatedAtMs` when given. Every value is invented.
+pub fn grok_meta(session_id: &str, workspace: &Path, updated_at_ms: Option<u64>) -> Value {
+    let mut v = json!({
+        "schemaVersion": 1,
+        "sessionId": session_id,
+        "origin": "host-native",
+        "createdAtMs": synthetic::CREATED_AT,
+        "title": synthetic_grok::TITLE,
+        "isArchived": false,
+        "workspacePaths": [workspace],
+    });
+    if let Some(t) = updated_at_ms {
+        v["updatedAtMs"] = json!(t);
+    }
+    v
+}
+
+/// Invented values of the synthetic Grok session.
+pub mod synthetic_grok {
+    pub const SESSION_ID: &str = "00000000-beef-4000-8000-00000000a1b2";
+    pub const TITLE: &str = "Synthetic gadget count";
+    pub const MODEL: &str = "synthetic-grok-1";
+    pub const MAX_TOKENS: u64 = 256_000;
+    pub const BREAKDOWN: [(&str, &str, u64); 3] = [
+        ("system_prompt", "System prompt", 900),
+        ("tools", "Tool definitions", 2100),
+        ("conversation", "Conversation", 300),
+    ];
+    pub const USED_TOKENS: u64 = 3300;
+}
+
+/// A complete synthetic Grok session under `grok_dir`: two messages, an
+/// older root without usage, and the latest root with [`synthetic_grok::BREAKDOWN`].
+/// Returns the database path.
+pub fn write_synthetic_grok_session(grok_dir: &Path) -> PathBuf {
+    use synthetic_grok::*;
+    let b = GrokSessionBuilder::create(grok_dir, SESSION_ID);
+    let ids = [synthetic::message_id(1), synthetic::message_id(2)];
+    b.blob(&hex(&ids[0]), json!({"role": "user", "content": "Count the gadgets."}).to_string().as_bytes());
+    b.blob(&hex(&synthetic::root_id(0, 0)), &root_blob(&ids[..1], 0, None, synthetic::CREATED_AT));
+    b.blob(&hex(&ids[1]), json!({"role": "assistant", "content": "There are 7 gadgets."}).to_string().as_bytes());
+    let details = Details { used: USED_TOKENS, max: MAX_TOKENS, categories: &BREAKDOWN };
+    let latest = hex(&synthetic::root_id(1, 0));
+    b.blob(&latest, &root_blob(&ids, 0, Some(&details), synthetic::CREATED_AT));
+    b.manifest(SESSION_ID, &latest);
+    b.item("agentHost:listingProjection", &json!({"title": TITLE, "updatedAtMs": 1}));
+    b.item("agentHost:turnModel", &json!({"modelId": MODEL, "parameters": []}));
+    b.finish()
+}
+
+// --------------------------------------------------------------------------
 // Synthetic fixture
 
 /// Invented ids and values of the synthetic store.

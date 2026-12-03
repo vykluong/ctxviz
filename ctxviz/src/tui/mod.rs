@@ -239,6 +239,9 @@ pub struct TuiOptions {
     pub timeline_rows: Option<u16>,
     /// `tui.json` to restore and save the `[`/`]` width; `None` disables it.
     pub state_path: Option<PathBuf>,
+    /// Unpinned only: follow sessions of this source alone (`--source`, else
+    /// `CTXVIZ_SOURCE`).
+    pub source: Option<crate::source::SourceKind>,
 }
 
 /// Build the app from startup options. `--split` wins over a width saved in
@@ -260,7 +263,7 @@ pub fn startup_app(store: Option<PathBuf>, opts: &TuiOptions) -> App {
 
 /// Run the app on `store`, or follow `current.json` when `None`.
 pub fn run(store: Option<PathBuf>, opts: TuiOptions) -> anyhow::Result<()> {
-    let rx = watch::spawn(store.clone());
+    let rx = watch::spawn(store.clone(), opts.source);
     let mut app = startup_app(store, &opts);
     let mut terminal = ratatui::init();
     let _guard = TerminalGuard;
@@ -452,7 +455,7 @@ mod tests {
 
     /// Draw a full frame of `store` and check the header, title, and tree.
     fn check_store_frame(store: &Store) -> Vec<String> {
-        // timeline: false keeps the test from writing a cache under ~/.cursor.
+        // timeline: false keeps the test from writing a cache in the state dir.
         let snap = Snapshot::load(store, SnapshotOptions { tree: true, timeline: false }).unwrap().unwrap();
         let pct = crate::render::statusline::percent_text(snap.percent.unwrap());
         let mut app = App::new();

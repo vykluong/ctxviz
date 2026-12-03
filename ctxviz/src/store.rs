@@ -1,6 +1,7 @@
 //! Read-only access to a cursor-agent chat store
-//! (`~/.cursor/chats/<md5(cwd)>/<agentId>/store.db`, tables `blobs(id, data)`
-//! and `meta(key, value)`).
+//! (`<cursor dir>/chats/<md5(cwd)>/<agentId>/store.db`, tables `blobs(id, data)`
+//! and `meta(key, value)`). The cursor dir is resolved like the Cursor CLI
+//! does it; see [`try_cursor_dir`].
 //!
 //! A store is untrusted input: it is opened read-only with defensive SQLite
 //! settings, `blobs` and `meta` must be real tables, and oversized values are
@@ -47,7 +48,7 @@ pub const MAX_BLOB_BYTES: i64 = 64 * 1024 * 1024;
 /// Upper bound on the hex-encoded meta value.
 pub const MAX_META_BYTES: i64 = 16 * 1024 * 1024;
 
-fn value_bytes(v: ValueRef<'_>) -> Vec<u8> {
+pub(crate) fn value_bytes(v: ValueRef<'_>) -> Vec<u8> {
     match v {
         ValueRef::Blob(b) | ValueRef::Text(b) => b.to_vec(),
         _ => Vec::new(),
@@ -55,7 +56,7 @@ fn value_bytes(v: ValueRef<'_>) -> Vec<u8> {
 }
 
 /// Defensive settings for a connection to an untrusted database.
-fn harden(conn: &Connection) -> Result<()> {
+pub(crate) fn harden(conn: &Connection) -> Result<()> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.pragma_update(None, "query_only", 1)?;
@@ -204,6 +205,18 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// When the session at `path` was last written, for ranking sessions against
+/// each other: the database's mtime, or the `-wal` mtime when the `-wal` is
+/// newer and not empty. An empty `-wal` is ignored because ctxviz's own
+/// read-only open creates one beside a cleanly closed WAL database, which
+/// would make any session ctxviz just read look newest; a reader never
+/// writes WAL frames, so a non-empty `-wal` always comes from the writer.
+/// `-shm` is never used. Change detection uses [`last_write`] instead.
+pub fn rank_time(path: &Path) -> Option<SystemTime> {
+    let s = last_write(path);
+    s.db_mtime.max(s.wal_mtime.filter(|_| s.wal_size.unwrap_or(0) > 0))
+}
+
 pub fn last_write(path: &Path) -> WriteStamp {
     let md = |p: &Path| std::fs::metadata(p).ok();
     let db = md(path);
@@ -218,7 +231,8 @@ pub fn last_write(path: &Path) -> WriteStamp {
 }
 
 /// `$HOME`, which must be set, non-empty, and absolute. There is no fallback
-/// to `/`: without a home there is no chats dir and no state dir.
+/// to `/`: without a home (and no `CURSOR_CONFIG_DIR` or `XDG_CONFIG_HOME`)
+/// there is no chats dir and no state dir.
 pub fn home() -> Result<PathBuf> {
     match std::env::var_os("HOME") {
         Some(h) if !h.is_empty() && Path::new(&h).is_absolute() => Ok(PathBuf::from(h)),
@@ -227,19 +241,131 @@ pub fn home() -> Result<PathBuf> {
     }
 }
 
-/// `~/.cursor/chats`, or an error when `HOME` is unusable.
-pub fn try_chats_dir() -> Result<PathBuf> {
-    Ok(home()?.join(".cursor/chats"))
+/// Overrides the Cursor CLI config dir, which holds `chats/` and `cli-config.json`.
+pub const CURSOR_CONFIG_DIR_ENV: &str = "CURSOR_CONFIG_DIR";
+
+/// ctxviz's own override for the Cursor CLI config dir, for when the shell's
+/// `CURSOR_CONFIG_DIR` is not the one the agent uses.
+pub const CTXVIZ_CURSOR_DIR_ENV: &str = "CTXVIZ_CURSOR_DIR";
+
+/// Where the Cursor CLI config dir came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorDirSource {
+    /// `$CTXVIZ_CURSOR_DIR`.
+    CtxvizEnv,
+    /// `$CURSOR_CONFIG_DIR`.
+    ConfigDirEnv,
+    /// `$XDG_CONFIG_HOME/cursor`.
+    XdgConfigHome,
+    /// `~/.cursor`.
+    Home,
 }
 
-/// Infallible form of [`try_chats_dir`] for lookups: without a usable `HOME`
-/// it returns a path under [`NO_HOME`] that never exists, so lookups find
+impl std::fmt::Display for CursorDirSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CursorDirSource::CtxvizEnv => "$CTXVIZ_CURSOR_DIR",
+            CursorDirSource::ConfigDirEnv => "$CURSOR_CONFIG_DIR",
+            CursorDirSource::XdgConfigHome => "$XDG_CONFIG_HOME/cursor",
+            CursorDirSource::Home => "~/.cursor",
+        })
+    }
+}
+
+/// The Cursor CLI config dir: `$CTXVIZ_CURSOR_DIR` if set, else resolved the
+/// way the CLI does it: `$CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`,
+/// else `~/.cursor`. A value that is empty or only whitespace counts as unset.
+/// Unlike the CLI, a relative path is an error: the status line runs in the
+/// workspace, so it would resolve somewhere else.
+pub fn try_cursor_dir() -> Result<PathBuf> {
+    Ok(try_cursor_dir_with_source()?.0)
+}
+
+/// [`try_cursor_dir`] and which variable chose it.
+pub fn try_cursor_dir_with_source() -> Result<(PathBuf, CursorDirSource)> {
+    resolve_cursor_dir(
+        std::env::var_os(CTXVIZ_CURSOR_DIR_ENV),
+        std::env::var_os(CURSOR_CONFIG_DIR_ENV),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        home,
+    )
+}
+
+/// A variable's value as a path, or `None` when unset, empty, or only whitespace.
+fn set_path(v: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    v.filter(|v| !v.to_string_lossy().trim().is_empty()).map(PathBuf::from)
+}
+
+/// [`try_cursor_dir_with_source`] over explicit values, for tests.
+pub fn resolve_cursor_dir(
+    ctxviz_env: Option<std::ffi::OsString>,
+    config_dir: Option<std::ffi::OsString>,
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: impl FnOnce() -> Result<PathBuf>,
+) -> Result<(PathBuf, CursorDirSource)> {
+    let (dir, source) = match (set_path(ctxviz_env), set_path(config_dir), set_path(xdg_config_home)) {
+        (Some(d), _, _) => (d, CursorDirSource::CtxvizEnv),
+        (None, Some(d), _) => (d, CursorDirSource::ConfigDirEnv),
+        (None, None, Some(x)) => (x.join("cursor"), CursorDirSource::XdgConfigHome),
+        (None, None, None) => (home()?.join(".cursor"), CursorDirSource::Home),
+    };
+    if !dir.is_absolute() {
+        bail!("{source} is not an absolute path: {}", dir.display());
+    }
+    Ok((dir, source))
+}
+
+/// Every Cursor CLI config dir the variables name, in precedence order and
+/// deduplicated: the [`resolve_cursor_dir`] result first (when it resolves),
+/// then the other absolute candidates. Blank and relative values, and
+/// `~/.cursor` without a usable home, are skipped silently. The status line
+/// searches these for its session, since the shell and the agent may disagree
+/// on the dir.
+pub fn candidate_cursor_dirs(
+    ctxviz_env: Option<std::ffi::OsString>,
+    config_dir: Option<std::ffi::OsString>,
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: impl FnOnce() -> Result<PathBuf>,
+) -> Vec<(PathBuf, CursorDirSource)> {
+    let all = [
+        (set_path(ctxviz_env), CursorDirSource::CtxvizEnv),
+        (set_path(config_dir), CursorDirSource::ConfigDirEnv),
+        (set_path(xdg_config_home).map(|x| x.join("cursor")), CursorDirSource::XdgConfigHome),
+        (home().ok().map(|h| h.join(".cursor")), CursorDirSource::Home),
+    ];
+    let mut out: Vec<(PathBuf, CursorDirSource)> = Vec::new();
+    for (dir, source) in all {
+        let Some(dir) = dir.filter(|d| d.is_absolute()) else { continue };
+        if !out.iter().any(|(d, _)| *d == dir) {
+            out.push((dir, source));
+        }
+    }
+    out
+}
+
+/// [`candidate_cursor_dirs`] from the process environment.
+pub fn candidate_cursor_dirs_from_env() -> Vec<(PathBuf, CursorDirSource)> {
+    candidate_cursor_dirs(
+        std::env::var_os(CTXVIZ_CURSOR_DIR_ENV),
+        std::env::var_os(CURSOR_CONFIG_DIR_ENV),
+        std::env::var_os("XDG_CONFIG_HOME"),
+        home,
+    )
+}
+
+/// `<cursor dir>/chats`, or an error when no cursor dir is usable.
+pub fn try_chats_dir() -> Result<PathBuf> {
+    Ok(try_cursor_dir()?.join("chats"))
+}
+
+/// Infallible form of [`try_chats_dir`] for lookups: without a usable cursor
+/// dir it returns a path under [`NO_HOME`] that never exists, so lookups find
 /// nothing instead of searching `/`.
 pub fn chats_dir() -> PathBuf {
     try_chats_dir().unwrap_or_else(|_| PathBuf::from(NO_HOME).join(".cursor/chats"))
 }
 
-/// Placeholder root used when `HOME` is unusable. Nothing is ever read from or
+/// Placeholder root used when no cursor dir is usable. Nothing is ever read from or
 /// written under it: `session::write_atomic` refuses paths below it.
 pub const NO_HOME: &str = "/nonexistent/ctxviz-no-home";
 
@@ -274,7 +400,42 @@ fn stores_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn newest(stores: Vec<PathBuf>) -> Option<PathBuf> {
-    stores.into_iter().max_by_key(|p| last_write(p).latest())
+    stores.into_iter().max_by_key(|p| rank_time(p))
+}
+
+/// Every `<chats>/*/*/store.db`.
+pub fn all_stores(chats: &Path) -> Vec<PathBuf> {
+    subdirs(chats).iter().flat_map(|d| stores_in(d)).collect()
+}
+
+/// The project dir for `cwd`, `<chats>/<md5(abs cwd)>`, plus the one for the
+/// canonical `cwd` when symlinks make it differ (the agent may hash either).
+/// Only the exact workspace: a chat started in a parent or child dir lives
+/// under another hash and does not count.
+pub fn workspace_project_dirs(chats: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![chats.join(project_hash(cwd))];
+    if let Ok(canon) = std::fs::canonicalize(cwd) {
+        let d = chats.join(project_hash(&canon));
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs
+}
+
+/// `store.db` files of the chats in [`workspace_project_dirs`].
+pub fn workspace_stores(chats: &Path, cwd: &Path) -> Vec<PathBuf> {
+    workspace_project_dirs(chats, cwd).iter().flat_map(|d| stores_in(d)).collect()
+}
+
+/// The error text for a workspace without Cursor chats.
+pub fn no_workspace_chats(chats: &Path, cwd: &Path) -> String {
+    format!(
+        "no cursor-agent chats for {} (looked in {}); pass --cwd <workspace> or --latest; \
+         set CTXVIZ_CURSOR_DIR if the agent uses another config dir (ctxviz doctor shows the dirs)",
+        cwd.display(),
+        chats.join(project_hash(cwd)).display()
+    )
 }
 
 /// Store for an exact agent id, searching every project dir. Ids that are not
@@ -290,7 +451,16 @@ pub fn try_store_for_agent(agent_id: &str) -> Result<Option<PathBuf>> {
     if !text::valid_id(agent_id) {
         bail!("invalid agent id {agent_id:?}");
     }
-    Ok(subdirs(&try_chats_dir()?).into_iter().map(|d| d.join(agent_id).join("store.db")).find(|p| p.is_file()))
+    Ok(store_for_agent_in(&try_chats_dir()?, agent_id))
+}
+
+/// `<chats>/*/<agent_id>/store.db` that is a file. An id that is not
+/// [`text::valid_id`] finds nothing.
+pub fn store_for_agent_in(chats: &Path, agent_id: &str) -> Option<PathBuf> {
+    if !text::valid_id(agent_id) {
+        return None;
+    }
+    subdirs(chats).into_iter().map(|d| d.join(agent_id).join("store.db")).find(|p| p.is_file())
 }
 
 /// Python `find_store`: explicit path, agent id (glob `*/<id>/store.db`),
@@ -307,16 +477,103 @@ pub fn find_store(chat: Option<&str>, cwd: &Path, latest: bool) -> Result<PathBu
     }
     let chats = try_chats_dir()?;
     if latest {
-        let all: Vec<PathBuf> = subdirs(&chats).iter().flat_map(|d| stores_in(d)).collect();
-        return newest(all).with_context(|| format!("no cursor-agent chats in {}", chats.display()));
+        return newest(all_stores(&chats)).with_context(|| format!("no cursor-agent chats in {}", chats.display()));
     }
-    let project = chats.join(project_hash(cwd));
-    match newest(stores_in(&project)) {
-        Some(p) => Ok(p),
-        None => bail!(
-            "no cursor-agent chats for {} (looked in {}); pass --cwd <workspace> or --latest",
-            cwd.display(),
-            project.display()
-        ),
+    newest(workspace_stores(&chats, cwd)).with_context(|| no_workspace_chats(&chats, cwd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    type Dirs = Vec<(PathBuf, CursorDirSource)>;
+
+    fn os(v: Option<&str>) -> Option<OsString> {
+        v.map(OsString::from)
+    }
+
+    fn resolve(ctxviz: Option<&str>, config: Option<&str>, xdg: Option<&str>) -> Result<(PathBuf, CursorDirSource)> {
+        resolve_cursor_dir(os(ctxviz), os(config), os(xdg), || Ok(PathBuf::from("/home/u")))
+    }
+
+    fn candidates(ctxviz: Option<&str>, config: Option<&str>, xdg: Option<&str>) -> Dirs {
+        candidate_cursor_dirs(os(ctxviz), os(config), os(xdg), || Ok(PathBuf::from("/home/u")))
+    }
+
+    #[test]
+    fn cursor_dir_follows_the_cli_order() {
+        let ok = |c, x| resolve(None, c, x).unwrap();
+        assert_eq!(ok(None, None), (PathBuf::from("/home/u/.cursor"), CursorDirSource::Home));
+        assert_eq!(ok(None, Some("/xdg")), (PathBuf::from("/xdg/cursor"), CursorDirSource::XdgConfigHome));
+        assert_eq!(ok(Some("/cfg"), Some("/xdg")), (PathBuf::from("/cfg"), CursorDirSource::ConfigDirEnv));
+        // Empty and whitespace-only values count as unset, as in the CLI.
+        assert_eq!(ok(Some(""), Some(" \t")), (PathBuf::from("/home/u/.cursor"), CursorDirSource::Home));
+        assert_eq!(ok(Some("  "), Some("/xdg")).1, CursorDirSource::XdgConfigHome);
+    }
+
+    #[test]
+    fn ctxviz_cursor_dir_wins() {
+        let ok = |t, c, x| resolve(t, c, x).unwrap();
+        let ctx = (PathBuf::from("/ctx"), CursorDirSource::CtxvizEnv);
+        assert_eq!(ok(Some("/ctx"), Some("/cfg"), Some("/xdg")), ctx);
+        assert_eq!(ok(Some("/ctx"), None, None), ctx);
+        assert_eq!(CursorDirSource::CtxvizEnv.to_string(), "$CTXVIZ_CURSOR_DIR");
+        // Blank falls through to the next variable.
+        assert_eq!(ok(Some(" "), Some("/cfg"), None), (PathBuf::from("/cfg"), CursorDirSource::ConfigDirEnv));
+        assert_eq!(ok(Some(""), None, Some("/xdg")).1, CursorDirSource::XdgConfigHome);
+        assert_eq!(ok(Some("\t"), None, None).1, CursorDirSource::Home);
+    }
+
+    #[test]
+    fn cursor_dir_rejects_relative_paths() {
+        let err = format!("{:#}", resolve(None, Some("rel/cfg"), None).unwrap_err());
+        assert!(err.contains("$CURSOR_CONFIG_DIR is not an absolute path"), "{err}");
+        let err = format!("{:#}", resolve(None, None, Some("rel")).unwrap_err());
+        assert!(err.contains("$XDG_CONFIG_HOME/cursor is not an absolute path"), "{err}");
+        // A relative override is an error even when the others are usable.
+        let err = format!("{:#}", resolve(Some("rel"), Some("/cfg"), None).unwrap_err());
+        assert!(err.contains("$CTXVIZ_CURSOR_DIR is not an absolute path: rel"), "{err}");
+    }
+
+    #[test]
+    fn cursor_dir_needs_home_only_as_the_fallback() {
+        let no_home = || -> Result<PathBuf> { bail!("HOME is not set") };
+        assert!(resolve_cursor_dir(None, None, None, no_home).is_err());
+        let (dir, _) = resolve_cursor_dir(None, Some("/cfg".into()), None, no_home).unwrap();
+        assert_eq!(dir, PathBuf::from("/cfg"));
+        let (dir, _) = resolve_cursor_dir(Some("/ctx".into()), None, None, no_home).unwrap();
+        assert_eq!(dir, PathBuf::from("/ctx"));
+        // Without a home, `~/.cursor` is not a candidate.
+        let dirs = candidate_cursor_dirs(None, Some("/cfg".into()), None, no_home);
+        assert_eq!(dirs, vec![(PathBuf::from("/cfg"), CursorDirSource::ConfigDirEnv)]);
+    }
+
+    #[test]
+    fn candidate_dirs_order_and_dedup() {
+        use CursorDirSource::*;
+        let p = PathBuf::from;
+        let all = vec![(p("/ctx"), CtxvizEnv), (p("/cfg"), ConfigDirEnv), (p("/xdg/cursor"), XdgConfigHome)];
+        let mut with_home = all.clone();
+        with_home.push((p("/home/u/.cursor"), Home));
+        assert_eq!(candidates(Some("/ctx"), Some("/cfg"), Some("/xdg")), with_home);
+        assert_eq!(candidates(None, None, None), vec![(p("/home/u/.cursor"), Home)]);
+        // The first source naming a dir keeps it; equal paths (a trailing
+        // slash included) appear once.
+        assert_eq!(
+            candidates(Some("/home/u/.cursor/"), Some("/xdg/cursor"), Some("/xdg")),
+            vec![(p("/home/u/.cursor"), CtxvizEnv), (p("/xdg/cursor"), ConfigDirEnv)]
+        );
+        // Blank and relative values are skipped silently.
+        assert_eq!(
+            candidates(Some(" "), Some("rel"), Some("/xdg")),
+            vec![(p("/xdg/cursor"), XdgConfigHome), (p("/home/u/.cursor"), Home)]
+        );
+        // The resolved dir always comes first.
+        for (t, c, x) in
+            [(Some("/ctx"), Some("/cfg"), None), (Some(""), Some("/cfg"), Some("/xdg")), (None, None, Some("/xdg"))]
+        {
+            assert_eq!(candidates(t, c, x)[0], resolve(t, c, x).unwrap(), "{t:?} {c:?} {x:?}");
+        }
     }
 }

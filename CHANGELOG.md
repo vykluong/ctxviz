@@ -6,6 +6,66 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0-rc.1] - 2026-12-02
+
+Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is deprecated: its sessions are still read, but it gets no new work.
+
+### Added
+
+- Grok Build support. ctxviz reads `<grok home>/agent-host/sessions/<id>/session.sqlite` read-only, plus the `meta.json`, `usage.json`, and `grok-compactions` files beside it. `snapshot`, `watch`, `tui`, `open`, and `doctor` work on Grok sessions.
+- The status line renders the breakdown and trend for Grok payloads. Configure it in `[ui.status_line]` of `~/.grok/config.toml`. A payload with a `schema_version` field is treated as Grok, and a Grok payload never searches the Cursor chat dirs. On a store error a Grok status line prints the payload-only row and exits 0, since Grok paints an error over a non-zero exit.
+- The Grok home is `$CTXVIZ_GROK_DIR`, else `$GROK_HOME`, else `~/.grok`. A blank value counts as unset, and a relative path is an error.
+- `--source cursor|grok` and `CTXVIZ_SOURCE` limit session selection to one source and set the status line's source. With `--chat`, `CTXVIZ_SOURCE` is only a preference: a path is used even when it is of the other source, and an id is looked up in the preferred source first, then in the other. The `--source` flag stays a constraint.
+- `--chat` accepts a Grok session id, a Grok session dir, or a path to `session.sqlite`, in addition to Cursor agent ids and `store.db` paths.
+- The Grok timeline shows one checkpoint per turn, with its turn number and end time from `usage.json`, and marks the turns listed in `grok-compactions` as compactions.
+- `ctxviz doctor` has a Grok section: `CTXVIZ_GROK_DIR` and `GROK_HOME`, the Grok home, the `[ui.status_line]` in its `config.toml` (with the section to add when it is missing), the sessions dir `<grok home>/agent-host/sessions` with its session count and newest write, and the source recorded in `current.json`. When only Grok is set up, missing Cursor pieces are `INFO:` instead of `WARN:`.
+- `current.json` records `source` and `grok_dir` for a Grok session. Files written for Cursor sessions are unchanged.
+- `ctxviz open` forwards `CTXVIZ_GROK_DIR` to the Kitty split when the Grok home was set explicitly.
+- The Context Explorer files Grok's `<dynamic_tools>` section (the MCP namespaces) under MCP & dynamic tools, as Grok's own breakdown does, instead of under the Conversation's first context message. Cursor chats keep the Python reference's attribution.
+- `snapshot --json` and `watch --json` include `"source": "grok"` for a Grok session. Cursor JSON is unchanged (no `source` key), so it still matches the Python reference.
+
+### Changed
+
+- Default session selection is workspace-aware across both sources: without `--chat` or `--latest`, ctxviz picks the most recently written session of the current workspace (or `--cwd`), Grok or Cursor. A Grok session belongs to a workspace when its `meta.json` names that exact dir. A tie goes to Grok. When nothing matches, the error suggests `--latest` and names the nearest Grok session in a parent or subdirectory.
+- `--latest` considers both sources.
+- An unpinned TUI whose `current.json` session is gone falls back to the newest session of the same workspace, never one of another project.
+- An unpinned TUI honors `--source` (and `CTXVIZ_SOURCE`): it follows only sessions of that source, and a `current.json` session of the other source is replaced by the newest session of the given source in the recorded workspace. An invalid `CTXVIZ_SOURCE` is now an error for `tui`, as for the other selecting commands, instead of being ignored. With `--chat` and no `--source` flag, every selecting command ignores an invalid `CTXVIZ_SOURCE`, so the Kitty split's `tui --chat <store>` still opens.
+- The state dir defaults to `<grok home>/ctxviz` when the Cursor config dir does not exist and neither `CTXVIZ_CURSOR_DIR` nor `CURSOR_CONFIG_DIR` is set (`XDG_CONFIG_HOME` alone does not count). Existing Cursor setups keep `<cursor dir>/ctxviz`.
+- The READMEs lead with Grok Build. Cursor CLI setup moved to a "Cursor CLI (deprecated)" section.
+
+### Deprecated
+
+- Cursor CLI (`cursor-agent`) support. It keeps working as in 0.2.0-rc.1, but new features target Grok Build only.
+
+### Known limits
+
+- The Grok store format is undocumented. It was observed with Grok Build 2.0.9 and one captured session on macOS; Linux was not captured. See `docs/grok-store-format.md` for the unverified points.
+- When the `usage.json` turns cannot be matched exactly to the roots (or `usage.json` is missing or incomplete), the Grok timeline falls back to one point per model call, with compactions inferred from drops in the message count.
+- When no Grok root carries token usage, the timeline is built from `usage.json` alone, and turns with more than one model call are estimates.
+- Opening a Grok store read-only can create empty `session.sqlite-wal` and `session.sqlite-shm` files next to it, as for Cursor stores.
+- Session selection and doctor examine at most the first 10,000 entries of the Grok sessions dir, in directory order; doctor says "first 10000 sessions examined" when that cap is hit. Past the cap, selection also checks the Grok session recorded in `current.json` directly, `snapshot`, `watch`, a pinned `tui` (`--cwd` or `--latest`), and `doctor` print a warning on stderr with the session they pick, and a "nothing found" error says that only the first 10,000 entries were examined and suggests `--chat <id>`. The status line never selects by scan and prints nothing.
+
+## [0.2.0-rc.1] - 2026-10-28
+
+### Added
+
+- `CTXVIZ_CURSOR_DIR` overrides the Cursor config dir for ctxviz alone. Precedence: `$CTXVIZ_CURSOR_DIR`, then `$CURSOR_CONFIG_DIR`, then `$XDG_CONFIG_HOME/cursor`, then `~/.cursor`. A blank value counts as unset, and a relative path is an error.
+- The status line searches every candidate Cursor dir for its session id, so it finds its store even when the shell environment and the agent disagree on the config dir.
+- `ctxviz doctor` runs setup checks before the store report and prints `OK:`, `INFO:`, and `WARN:` lines for the version, the resolved dirs, the `statusLine` wiring in `cli-config.json`, chats, `current.json`, stale temp files, and Kitty. It exits 1 only when a `WARN:` line was printed.
+- `--version` includes build info: `ctxviz 0.2.0-rc.1 (<commit>)`, with a `-dirty` suffix for a modified checkout, or `(unknown)` when built outside git.
+- `current.json` records `cursor_dir` (the dir where the status line found the store) and `ctxviz_version`.
+- `ctxviz open` passes the resolved Cursor and state dirs to the Kitty split, so the TUI uses the same dirs as the shell that opened it.
+- `ctxviz tui` removes stale `.current.json.tmp.*` files older than one hour from the state dir when it starts.
+
+### Changed
+
+- `current.json` is written without fsync. Rename atomicity is enough for a cache rewritten on every tick, and the fsync was slow enough that the host killed the status line mid-write and left temp files behind.
+
+### Fixed
+
+- Chats and the default state dir follow the Cursor CLI config dir instead of always using `~/.cursor`. With a relocated config dir, the status line used to show only the payload row (no breakdown or trend) and created `~/.cursor/ctxviz`, and the TUI and `snapshot` could not find chats or picked a stale one with `--latest`.
+- `ctxviz doctor` prints the resolved config, chats, and state dirs.
+
 ## [0.1.0] - 2026-10-21
 
 Initial public release.
@@ -30,5 +90,7 @@ Initial public release.
 - State is written only under `~/.cursor/ctxviz` (or `$CTXVIZ_STATE_DIR`, which moves every state file), with directories 0700 and files 0600. Stdin payload, theme file, and state file reads are capped. Caveat: opening a WAL-mode store still makes SQLite create `store.db-wal` and `store.db-shm` next to it.
 - No network access and no telemetry.
 
-[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.3.0-rc.1...HEAD
+[0.3.0-rc.1]: https://github.com/vykluong/ctxviz/compare/v0.2.0-rc.1...v0.3.0-rc.1
+[0.2.0-rc.1]: https://github.com/vykluong/ctxviz/compare/v0.1.0...v0.2.0-rc.1
 [0.1.0]: https://github.com/vykluong/ctxviz/releases/tag/v0.1.0

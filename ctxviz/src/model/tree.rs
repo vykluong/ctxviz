@@ -5,7 +5,8 @@
 //! Lengths are code points (Python `len`), never bytes.
 
 use crate::model::breakdown::BreakdownEntry;
-use crate::model::categories::{self, SECTION_TAGS};
+use crate::model::categories::{self, GROK_ONLY_SECTION_TAGS, SECTION_TAGS};
+use crate::source::{SessionRef, SourceKind};
 use crate::store::Store;
 use crate::text::{sanitize_single_line, sanitize_terminal_text};
 use anyhow::Result;
@@ -435,6 +436,11 @@ fn title(s: &str) -> String {
 
 /// Build the explorer tree from the root's message ids and server breakdown.
 pub fn build_tree(store: &Store, message_ids: &[String], breakdown: &[BreakdownEntry]) -> Result<Tree> {
+    build_tree_in(store.into(), message_ids, breakdown)
+}
+
+/// [`build_tree`] over any session source.
+pub fn build_tree_in(session: SessionRef<'_>, message_ids: &[String], breakdown: &[BreakdownEntry]) -> Result<Tree> {
     let mut tree = Tree::default();
     let server: HashMap<&str, u64> = breakdown.iter().map(|c| (c.id.as_str(), c.estimated_tokens)).collect();
     for c in &categories::CATEGORIES {
@@ -442,6 +448,7 @@ pub fn build_tree(store: &Store, message_ids: &[String], breakdown: &[BreakdownE
     }
 
     let mut sections = [0u64; SECTION_TAGS.len()];
+    let grok = session.kind() == SourceKind::Grok;
     let (mut turn, mut turn_count) = ("turn:0".to_string(), 0u64);
     tree.add(
         turn.clone(),
@@ -454,7 +461,7 @@ pub fn build_tree(store: &Store, message_ids: &[String], breakdown: &[BreakdownE
     );
 
     for (i, bid) in message_ids.iter().enumerate() {
-        let Some(raw) = store.blob(bid)? else { continue };
+        let Some(raw) = session.message(bid)? else { continue };
         // Python would raise on a non-JSON message blob; skip it instead.
         let Ok(msg) = serde_json::from_slice::<Value>(&raw) else { continue };
         let parts = message_parts(&msg);
@@ -477,6 +484,9 @@ pub fn build_tree(store: &Store, message_ids: &[String], breakdown: &[BreakdownE
             // Carve out rules/skills/subagents/mcp sections (desktop xI_).
             for (t, (tag, cid)) in SECTION_TAGS.iter().enumerate() {
                 let re = &SECTIONS[t];
+                if !grok && GROK_ONLY_SECTION_TAGS.contains(tag) {
+                    continue;
+                }
                 if !text.contains(&format!("<{tag}>")) {
                     continue;
                 }
@@ -716,6 +726,61 @@ mod tests {
         }
         drop(c);
         TempStore { store: Some(Store::open(&path).unwrap()), _dir: dir }
+    }
+
+    /// A throwaway Grok session.sqlite holding `blobs` (id -> JSON), opened
+    /// read-only, in a unique dir removed on drop.
+    fn temp_grok_store(name: &str, blobs: &[(&str, Value)]) -> (crate::source::grok::GrokStore, TempDir) {
+        let dir = TempDir::new("ctxviz-tree-grok", name);
+        let path = dir.0.join("session.sqlite");
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.execute_batch(
+            "create table ItemTable(key text unique on conflict replace, value blob); \
+             create table cursorDiskKV(key text unique on conflict replace, value blob);",
+        )
+        .unwrap();
+        for (id, v) in blobs {
+            c.execute(
+                "insert into cursorDiskKV(key, value) values (?, ?)",
+                rusqlite::params![format!("agentKv:blob:{id}"), serde_json::to_vec(v).unwrap()],
+            )
+            .unwrap();
+        }
+        drop(c);
+        (crate::source::grok::GrokStore::open(&path).unwrap(), dir)
+    }
+
+    const DYNAMIC_TOOLS_CTX: &str = "<user_info>u</user_info>\n<dynamic_tools>\nintro\n<dynamic_tool_namespaces>\n\
+                   <namespace name=\"docs\" tools=\"a\" />\n<namespace name=\"cursor\" tools=\"b, c\" />\n\
+                   </dynamic_tool_namespaces>\noutro\n</dynamic_tools>";
+
+    #[test]
+    fn grok_dynamic_tools_go_to_mcp_not_the_conversation() {
+        let ctx = DYNAMIC_TOOLS_CTX;
+        let blobs = [("u", json!({"role": "user", "content": ctx}))];
+        let (store, _dir) = temp_grok_store("dynamic-tools", &blobs);
+        let tree = build_tree_in((&store).into(), &["u".into()], &[]).unwrap();
+        drop(store);
+        let mcp: Vec<_> = tree.nodes.iter().filter(|n| n.category_id == "mcp" && n.kind == "item").collect();
+        let labels: Vec<_> = mcp.iter().map(|n| n.label.as_str()).collect();
+        assert_eq!(labels, ["docs", "cursor", "(section text)"]);
+        let whole = ctx.find("<dynamic_tools>").map(|i| chars(&ctx[i..])).unwrap();
+        assert_eq!(mcp.iter().map(|n| n.character_count).sum::<u64>(), whole);
+        let conv = tree.nodes.iter().find(|n| n.category_id == "conversation" && n.kind == "message").unwrap();
+        assert_eq!(conv.text.as_deref(), Some("<user_info>u</user_info>\n"));
+    }
+
+    /// Cursor output must match the Python reference, which has no
+    /// `dynamic_tools` tag: the section stays in the conversation.
+    #[test]
+    fn cursor_dynamic_tools_stay_in_the_conversation() {
+        let ctx = DYNAMIC_TOOLS_CTX;
+        let blobs = [("u", json!({"role": "user", "content": ctx}))];
+        let store = temp_store("dynamic-tools-cursor", &blobs);
+        let tree = build_tree(&store, &["u".into()], &[]).unwrap();
+        assert!(!tree.nodes.iter().any(|n| n.category_id == "mcp" && n.kind != "category"));
+        let conv = tree.nodes.iter().find(|n| n.category_id == "conversation" && n.kind == "message").unwrap();
+        assert_eq!(conv.text.as_deref(), Some(ctx));
     }
 
     const OSC52: &str = "\x1b]52;c;QUJD\x07";

@@ -34,7 +34,7 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     }
 }
 
-/// `~/.cursor/ctxviz/open.log`: one line per failed `ctxviz open`.
+/// `<state dir>/open.log`: one line per failed `ctxviz open`.
 pub fn log_path() -> PathBuf {
     crate::session::state_dir().join("open.log")
 }
@@ -49,7 +49,7 @@ pub const LOG_MAX_BYTES: u64 = 256 * 1024;
 /// symlink or other non-file at `path` is left alone.
 fn log_line(path: &Path, ts: u64, msg: &str) {
     if path.starts_with(crate::store::NO_HOME) {
-        return; // No HOME: nowhere to log, and never create the placeholder.
+        return; // No state dir: nowhere to log, and never create the placeholder.
     }
     if let Some(dir) = path.parent() {
         let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
@@ -95,16 +95,45 @@ fn resolve_chat(p: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(p).map_err(|e| format!("--chat {}: {e}", p.display()))
 }
 
+/// The store to show for `cur` when no `--chat` is given, or a message
+/// naming the session's source when there is none to show.
+fn session_store(cur: &CurrentSession) -> Result<PathBuf, String> {
+    use crate::source::SourceKind;
+    match cur.source_kind() {
+        Some(SourceKind::Cursor) => cur.store.clone().ok_or_else(|| "current session has no store path".to_string()),
+        // Older status lines recorded no store for a Grok session: look the
+        // session id up under the recorded (else resolved) Grok home.
+        Some(SourceKind::Grok) => cur.store.clone().map_or_else(
+            || {
+                let dir = cur.grok_dir.clone().or_else(|| crate::source::grok::try_grok_dir().ok());
+                dir.and_then(|d| crate::source::grok::session_db_in(&d, &cur.session_id)).ok_or_else(|| {
+                    format!(
+                        "current Grok session {} has no session.sqlite in the Grok home; run ctxviz doctor",
+                        crate::text::sanitize_single_line(&cur.session_id)
+                    )
+                })
+            },
+            Ok,
+        ),
+        None => Err(format!(
+            "current session has unknown source {:?}; run ctxviz doctor",
+            crate::text::sanitize_single_line(cur.source.as_deref().unwrap_or_default())
+        )),
+    }
+}
+
 fn open(args: Args) -> Result<(), String> {
     let mut k = kitty::detect().map_err(|reason| {
         format!("not in Kitty ({reason}; a kitty.conf `launch --type=background` needs --allow-remote-control)")
     })?;
-    // Without a usable HOME (and no CTXVIZ_STATE_DIR) the state path is an
+    // Without a usable cursor dir (and no CTXVIZ_STATE_DIR) the state path is an
     // internal placeholder, so report the cause instead of that path.
-    let current =
-        crate::session::try_state_dir().map_err(|e| format!("no current session ({e:#})"))?.join("current.json");
-    let cur = CurrentSession::read_from(&current)
-        .ok_or_else(|| format!("no current session ({} missing or unreadable)", current.display()))?;
+    let current = crate::session::try_state_dir()
+        .map_err(|e| format!("no current session ({e:#}); run ctxviz doctor"))?
+        .join("current.json");
+    let cur = CurrentSession::read_from(&current).ok_or_else(|| {
+        format!("no current session ({} missing or unreadable); run ctxviz doctor", current.display())
+    })?;
     // The agent window recorded by the status line wins: a `--type=background`
     // launch from kitty.conf has no KITTY_WINDOW_ID of its own.
     if let Some(w) = cur.kitty_window_id.clone().filter(|w| !w.is_empty()) {
@@ -117,7 +146,7 @@ fn open(args: Args) -> Result<(), String> {
     }
     let store = match args.chat {
         Some(p) => resolve_chat(&p)?,
-        None => cur.store.clone().ok_or("current session has no store path")?,
+        None => session_store(&cur)?,
     };
     let cwd = match cur.cwd.clone() {
         Some(c) => c,
@@ -219,6 +248,27 @@ mod tests {
         assert!(got.is_absolute());
         assert_eq!(got, std::fs::canonicalize(dir.join("store.db")).unwrap());
         assert!(resolve_chat(&dir.join("missing.db")).is_err());
+    }
+
+    #[test]
+    fn session_store_is_source_aware() {
+        let cursor =
+            CurrentSession { session_id: "abc".into(), store: Some("/s/store.db".into()), ..Default::default() };
+        assert_eq!(session_store(&cursor).unwrap(), PathBuf::from("/s/store.db"));
+        let no_store = CurrentSession { store: None, ..cursor.clone() };
+        assert_eq!(session_store(&no_store).unwrap_err(), "current session has no store path");
+
+        let grok = CurrentSession { source: Some("grok".into()), grok_dir: Some("/h/.grok".into()), ..no_store };
+        let err = session_store(&grok).unwrap_err();
+        assert!(err.contains("Grok session abc has no session.sqlite"), "{err}");
+        assert!(!err.contains("store path"), "{err}");
+        // A recorded Grok store path is passed through.
+        let with_store = CurrentSession { store: Some("/h/.grok/s".into()), ..grok.clone() };
+        assert_eq!(session_store(&with_store).unwrap(), PathBuf::from("/h/.grok/s"));
+
+        let odd = CurrentSession { source: Some("cl\x1baude".into()), ..grok };
+        let err = session_store(&odd).unwrap_err();
+        assert!(err.contains("unknown source") && !err.contains('\x1b'), "{err}");
     }
 
     #[test]

@@ -1,8 +1,16 @@
-//! `~/.cursor/ctxviz/current.json`: the session the status line last saw,
-//! so `ctxviz open` and an unpinned TUI can follow it.
+//! `<state dir>/current.json`: the session the status line last saw, so
+//! `ctxviz open` and an unpinned TUI can follow it.
 //!
-//! Also owns the state dir (`$CTXVIZ_STATE_DIR` or `~/.cursor/ctxviz`) and the
-//! hardened atomic writer every state file goes through.
+//! `current.json` also records `cursor_dir`, the Cursor CLI config dir the
+//! status line found the store in (it searches every candidate dir, so this
+//! can differ from the dir the shell resolves), and `ctxviz_version`, the
+//! binary that wrote it. It is written by rename without fsync.
+//!
+//! Also owns the state dir (`$CTXVIZ_STATE_DIR` or `<cursor dir>/ctxviz`, where
+//! the cursor dir is resolved by [`crate::store::try_cursor_dir`], honoring
+//! `$CTXVIZ_CURSOR_DIR` first; `<grok home>/ctxviz` on a Grok-only machine, see
+//! [`resolve_state_dir`]), the hardened atomic writer every state file
+//! goes through, and the sweep of stale temp files.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -10,6 +18,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 /// Largest JSON state file ctxviz reads (`current.json`, `tui.json`, timeline
 /// caches). Larger files read as missing.
@@ -24,18 +33,74 @@ pub struct CurrentSession {
     pub model: Option<String>,
     /// Unix seconds of the last write.
     pub ts: u64,
+    /// The Cursor CLI config dir the store was found in. Absent in files
+    /// written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_dir: Option<PathBuf>,
+    /// Version of the ctxviz binary that wrote the file. Absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctxviz_version: Option<String>,
+    /// The agent CLI the session belongs to (`"grok"`); absent means Cursor,
+    /// which is what every file written before this field existed holds.
+    /// Never written for Cursor sessions, so their file is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The resolved Grok home, for Grok sessions. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_dir: Option<PathBuf>,
 }
+
+/// Overrides the state dir.
+pub const CTXVIZ_STATE_DIR_ENV: &str = "CTXVIZ_STATE_DIR";
 
 /// The one state dir: `$CTXVIZ_STATE_DIR` if set and non-empty, else
-/// `~/.cursor/ctxviz`. Errors when neither is usable.
+/// `ctxviz` in the Cursor CLI config dir ([`crate::store::try_cursor_dir`],
+/// `~/.cursor/ctxviz` by default), except that a Grok-only machine (no
+/// Cursor dir on disk and no Cursor variable set, a Grok home that is) uses
+/// `<grok home>/ctxviz`. See
+/// [`resolve_state_dir`]. Errors when neither is usable.
 pub fn try_state_dir() -> Result<PathBuf> {
-    match std::env::var_os("CTXVIZ_STATE_DIR") {
-        Some(d) if !d.is_empty() => Ok(PathBuf::from(d)),
-        _ => Ok(crate::store::home()?.join(".cursor/ctxviz")),
-    }
+    resolve_state_dir(
+        std::env::var_os(CTXVIZ_STATE_DIR_ENV),
+        crate::store::try_cursor_dir_with_source(),
+        || crate::source::grok::try_grok_dir().ok(),
+        Path::is_dir,
+    )
 }
 
-/// Infallible [`try_state_dir`]: without a usable `HOME` (and no override) it
+/// [`try_state_dir`] over explicit inputs, for tests.
+///
+/// 1. `state_env`, when set and non-empty.
+/// 2. `<cursor dir>/ctxviz` when the Cursor dir exists on disk, or when a
+///    Cursor variable chose it (`$CTXVIZ_CURSOR_DIR`, `$CURSOR_CONFIG_DIR`):
+///    an explicit Cursor setting is honored as before. `$XDG_CONFIG_HOME` is
+///    generic, not a Cursor setting, so `$XDG_CONFIG_HOME/cursor` counts only
+///    when it exists.
+/// 3. `<grok home>/ctxviz` when the Cursor dir is the `~/.cursor` default or
+///    `$XDG_CONFIG_HOME/cursor`, it does not exist, and the Grok home
+///    (`grok`, resolved lazily) exists.
+/// 4. Otherwise `<cursor dir>/ctxviz` as before, and a Cursor dir that does
+///    not resolve stays an error.
+pub fn resolve_state_dir(
+    state_env: Option<std::ffi::OsString>,
+    cursor: Result<(PathBuf, crate::store::CursorDirSource)>,
+    grok: impl FnOnce() -> Option<PathBuf>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Result<PathBuf> {
+    if let Some(d) = state_env.filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(d));
+    }
+    let (cursor, source) = cursor?;
+    let implicit = matches!(source, crate::store::CursorDirSource::Home | crate::store::CursorDirSource::XdgConfigHome);
+    if implicit && !is_dir(&cursor) {
+        if let Some(g) = grok().filter(|g| is_dir(g)) {
+            return Ok(g.join("ctxviz"));
+        }
+    }
+    Ok(cursor.join("ctxviz"))
+}
+
+/// Infallible [`try_state_dir`]: without a usable cursor dir (and no override) it
 /// returns a path under [`crate::store::NO_HOME`], which reads as empty and
 /// which [`write_atomic`] refuses to write.
 pub fn state_dir() -> PathBuf {
@@ -50,11 +115,29 @@ pub fn read_capped(path: &Path) -> Option<Vec<u8>> {
     (buf.len() as u64 <= MAX_STATE_BYTES).then_some(buf)
 }
 
+/// Whether a file can be created in `dir` (created first, mode 0o700, like
+/// [`write_atomic_with`] does): a probe file is created and removed. False
+/// under [`crate::store::NO_HOME`].
+pub fn dir_writable(dir: &Path) -> bool {
+    if dir.starts_with(crate::store::NO_HOME)
+        || std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).is_err()
+    {
+        return false;
+    }
+    let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let probe = dir.join(format!(".probe.tmp.{}.{nanos}", std::process::id()));
+    let ok = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&probe).is_ok();
+    if ok {
+        let _ = std::fs::remove_file(&probe);
+    }
+    ok
+}
+
 pub fn current_path() -> PathBuf {
     state_dir().join("current.json")
 }
 
-/// `~/.cursor/ctxviz/tui.json`: TUI layout remembered across runs.
+/// `<state dir>/tui.json`: TUI layout remembered across runs.
 pub fn tui_state_path() -> PathBuf {
     state_dir().join("tui.json")
 }
@@ -80,16 +163,34 @@ impl TuiState {
     }
 }
 
+/// Whether [`write_atomic_with`] flushes the temp file to disk before the rename.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Durability {
+    /// `sync_all` before the rename: the new contents survive a crash.
+    Sync,
+    /// Rename only. Readers still see the old or the new file, never a torn
+    /// one, but a crash can lose the latest write. Fine for a cache that is
+    /// rewritten on every status line tick.
+    NoSync,
+}
+
+/// [`write_atomic_with`] with [`Durability::Sync`].
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_atomic_with(path, bytes, Durability::Sync)
+}
+
 /// Write `bytes` to `path` atomically: a fresh temp file in the same dir
-/// (`create_new`, mode 0o600, unique name), `sync_all`, then rename. Missing
+/// (`create_new`, mode 0o600, unique name `.<name>.tmp.<pid>.<nanos>.<n>`),
+/// `sync_all` when `durability` is [`Durability::Sync`], then rename. Missing
 /// parent dirs are created with mode 0o700. An existing parent dir owned by
 /// us with looser bits is tightened to 0o700, and the renamed file to 0o600
 /// (symlinks are never chmodded). Paths under [`crate::store::NO_HOME`] are
-/// refused.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+/// refused. A process killed before the rename leaves its temp file behind;
+/// [`sweep_stale_tmp_files`] removes those.
+pub fn write_atomic_with(path: &Path, bytes: &[u8], durability: Durability) -> Result<()> {
     if path.starts_with(crate::store::NO_HOME) {
         // The sentinel path is internal; do not show it to the user.
-        bail!("not writing state: HOME is not set and CTXVIZ_STATE_DIR is empty");
+        bail!("not writing state: HOME is not set (or CURSOR_CONFIG_DIR or XDG_CONFIG_HOME is not absolute) and CTXVIZ_STATE_DIR is empty; set CTXVIZ_CURSOR_DIR to the Cursor CLI config dir");
     }
     let name = path.file_name().with_context(|| format!("no file name in {}", path.display()))?;
     let dir = match path.parent() {
@@ -115,7 +216,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
             .open(&tmp)
             .with_context(|| format!("creating {}", tmp.display()))?;
         f.write_all(bytes).with_context(|| format!("writing {}", tmp.display()))?;
-        f.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+        if durability == Durability::Sync {
+            f.sync_all().with_context(|| format!("syncing {}", tmp.display()))?;
+        }
         #[cfg(unix)]
         {
             // The temp file was just created by us, so its owner is our uid.
@@ -168,17 +271,71 @@ impl CurrentSession {
         self.write_to(&current_path())
     }
 
-    /// Refuses a `session_id` that is not [`crate::text::valid_id`].
+    /// Refuses a `session_id` that is not [`crate::text::valid_id`]. Written
+    /// with [`Durability::NoSync`]: the status line rewrites this file on every
+    /// tick, the rename alone keeps readers from seeing a torn file, and the
+    /// fsync was slow enough that the host killed the status line mid-write.
     pub fn write_to(&self, path: &Path) -> Result<()> {
         if !crate::text::valid_id(&self.session_id) {
             bail!("invalid session id {:?}", self.session_id);
         }
-        write_atomic(path, &serde_json::to_vec_pretty(self)?)
+        write_atomic_with(path, &serde_json::to_vec_pretty(self)?, Durability::NoSync)
+    }
+
+    /// The session's source: Cursor when `source` is absent, `None` for a
+    /// value this binary does not know (written by a newer one).
+    pub fn source_kind(&self) -> Option<crate::source::SourceKind> {
+        use crate::source::SourceKind;
+        match self.source.as_deref() {
+            None => Some(SourceKind::Cursor),
+            Some(s) => [SourceKind::Cursor, SourceKind::Grok].into_iter().find(|k| k.as_str() == s),
+        }
     }
 
     pub fn now_ts() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
     }
+}
+
+/// Temp files [`write_atomic_with`] left behind are removed after this long.
+pub const TMP_STALE_AFTER: Duration = Duration::from_secs(60 * 60);
+
+/// Delete regular files in `dir` whose name `keep_name` accepts and that were
+/// last modified more than `max_age` ago. Uses `symlink_metadata`, so a
+/// symlink is never followed or removed. Best effort; returns how many were
+/// removed (0 when `dir` is missing).
+pub fn sweep_dir(dir: &Path, max_age: Duration, keep_name: impl Fn(&str) -> bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    let now = SystemTime::now();
+    let mut removed = 0;
+    for e in entries.flatten() {
+        if !keep_name(&e.file_name().to_string_lossy()) {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        let old = meta.modified().ok().and_then(|m| now.duration_since(m).ok()).is_some_and(|age| age > max_age);
+        if meta.is_file() && old && std::fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Whether `name` looks like a [`write_atomic_with`] temp file.
+pub fn is_tmp_name(name: &str) -> bool {
+    name.starts_with('.') && name.contains(".tmp.")
+}
+
+/// Remove [`write_atomic_with`] temp files older than [`TMP_STALE_AFTER`] from
+/// `dir`. Returns how many were removed.
+pub fn sweep_tmp_files_in(dir: &Path) -> usize {
+    sweep_dir(dir, TMP_STALE_AFTER, is_tmp_name)
+}
+
+/// [`sweep_tmp_files_in`] on the state dir, run on TUI start. Does not create
+/// the state dir; 0 when it cannot be resolved.
+pub fn sweep_stale_tmp_files() -> usize {
+    try_state_dir().map_or(0, |d| sweep_tmp_files_in(&d))
 }
 
 #[cfg(test)]
@@ -240,6 +397,184 @@ mod tests {
         let path = PathBuf::from(crate::store::NO_HOME).join(".cursor/ctxviz/current.json");
         let err = format!("{:#}", write_atomic(&path, b"{}").unwrap_err());
         assert!(err.contains("HOME is not set"), "{err}");
+        assert!(err.contains("CTXVIZ_CURSOR_DIR"), "{err}");
         assert!(!err.contains(crate::store::NO_HOME), "{err}");
+    }
+
+    #[test]
+    fn current_session_parses_old_files() {
+        let old = br#"{"session_id":"abc","store":"/s/store.db","cwd":"/w","kitty_window_id":"3","model":"m","ts":7}"#;
+        let root = crate::test_support::TempDir::new("session-old-current");
+        let path = root.join("current.json");
+        std::fs::write(&path, old).unwrap();
+        let cur = CurrentSession::read_from(&path).unwrap();
+        assert_eq!((cur.session_id.as_str(), cur.ts), ("abc", 7));
+        assert_eq!((cur.cursor_dir.as_deref(), cur.ctxviz_version.as_deref()), (None, None));
+        // Absent fields stay absent on write; present ones round-trip.
+        let json = String::from_utf8(serde_json::to_vec(&cur).unwrap()).unwrap();
+        assert!(!json.contains("cursor_dir") && !json.contains("ctxviz_version"), "{json}");
+        let new = CurrentSession { cursor_dir: Some("/c".into()), ctxviz_version: Some("1.2.3".into()), ..cur };
+        new.write_to(&path).unwrap();
+        assert_eq!(CurrentSession::read_from(&path), Some(new));
+    }
+
+    #[test]
+    fn current_session_source_fields_round_trip() {
+        use crate::source::SourceKind;
+        let root = crate::test_support::TempDir::new("session-source-fields");
+        let path = root.join("current.json");
+        let cursor = CurrentSession { session_id: "abc".into(), ts: 7, ..Default::default() };
+        cursor.write_to(&path).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(!json.contains("source") && !json.contains("grok_dir"), "{json}");
+        let back = CurrentSession::read_from(&path).unwrap();
+        assert_eq!((back.source_kind(), &back), (Some(SourceKind::Cursor), &cursor));
+
+        let grok = CurrentSession { source: Some("grok".into()), grok_dir: Some("/g/.grok".into()), ..cursor };
+        grok.write_to(&path).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains(r#""source": "grok""#) && json.contains(r#""grok_dir": "/g/.grok""#), "{json}");
+        let back = CurrentSession::read_from(&path).unwrap();
+        assert_eq!((back.source_kind(), &back), (Some(SourceKind::Grok), &grok));
+
+        // The previous struct (no new fields) still reads the new file.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            session_id: String,
+            store: Option<PathBuf>,
+            cwd: Option<PathBuf>,
+            kitty_window_id: Option<String>,
+            model: Option<String>,
+            ts: u64,
+            #[serde(default)]
+            cursor_dir: Option<PathBuf>,
+            #[serde(default)]
+            ctxviz_version: Option<String>,
+        }
+        let old: Old = serde_json::from_str(&json).unwrap();
+        assert_eq!((old.session_id.as_str(), old.ts), ("abc", 7));
+        // An unknown source from a newer binary reads as unknown, not Cursor.
+        assert_eq!(CurrentSession { source: Some("other".into()), ..grok }.source_kind(), None);
+    }
+
+    #[test]
+    fn sweep_dir_keeps_fresh_and_skips_symlinks() {
+        let root = crate::test_support::TempDir::new("session-sweep");
+        let past = SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let set_old = |p: &Path| std::fs::File::options().write(true).open(p).unwrap().set_modified(past).unwrap();
+        let stale = root.join(".current.json.tmp.1.2.0");
+        let fresh = root.join(".current.json.tmp.1.3.1");
+        let other = root.join("current.json");
+        for p in [&stale, &fresh, &other] {
+            std::fs::write(p, "{}").unwrap();
+        }
+        set_old(&stale);
+        set_old(&other);
+        // A fresh symlink to an old file is not removed: its own mtime counts,
+        // and a symlink is never a regular file.
+        let target = root.join(".victim.tmp.0");
+        std::fs::write(&target, "keep").unwrap();
+        let link = root.join(".link.tmp.0");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        set_old(&target);
+        let sub = root.join(".dir.tmp.0");
+        std::fs::create_dir(&sub).unwrap();
+
+        assert_eq!(sweep_dir(&root, TMP_STALE_AFTER, |n| n.starts_with(".current") || n.starts_with(".link")), 1);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(other.exists());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+        assert!(target.exists());
+        assert_eq!(sweep_tmp_files_in(&root), 1, "the old target itself matches");
+        assert!(sub.is_dir());
+        assert_eq!(sweep_dir(&root.join("missing"), TMP_STALE_AFTER, |_| true), 0);
+        assert!(!is_tmp_name("current.json") && !is_tmp_name(".hidden") && is_tmp_name(".tui.json.tmp.9.9.9"));
+    }
+
+    /// A temp root with optional `cursor` and `grok` dirs on disk.
+    fn state_matrix_root(name: &str, cursor: bool, grok: bool) -> crate::test_support::TempDir {
+        let root = crate::test_support::TempDir::new(name);
+        for (make, sub) in [(cursor, "home/.cursor"), (grok, "home/.grok")] {
+            if make {
+                std::fs::create_dir_all(root.join(sub)).unwrap();
+            }
+        }
+        root
+    }
+
+    fn resolve_in(root: &Path, state_env: Option<&Path>) -> Result<PathBuf> {
+        let cursor = Ok((root.join("home/.cursor"), crate::store::CursorDirSource::Home));
+        let grok = root.join("home/.grok");
+        resolve_state_dir(state_env.map(|p| p.as_os_str().to_owned()), cursor, || Some(grok), Path::is_dir)
+    }
+
+    #[test]
+    fn state_dir_matrix() {
+        // (cursor dir on disk, grok home on disk, expected dir under the temp root)
+        for (cursor, grok, want) in [
+            (true, false, "home/.cursor/ctxviz"),
+            (false, true, "home/.grok/ctxviz"),
+            (true, true, "home/.cursor/ctxviz"),
+            (false, false, "home/.cursor/ctxviz"),
+        ] {
+            let root = state_matrix_root("session-state-matrix", cursor, grok);
+            assert_eq!(resolve_in(&root, None).unwrap(), root.join(want), "cursor={cursor} grok={grok}");
+            // An empty override counts as unset.
+            assert_eq!(resolve_in(&root, Some(Path::new(""))).unwrap(), root.join(want));
+            // CTXVIZ_STATE_DIR wins in every case.
+            let state = root.join("state");
+            assert_eq!(resolve_in(&root, Some(&state)).unwrap(), state);
+            // Resolving never creates anything.
+            assert!(!root.join(want).exists() && !state.exists());
+        }
+    }
+
+    #[test]
+    fn state_dir_grok_fallback_edges() {
+        use crate::store::CursorDirSource;
+        let root = state_matrix_root("session-state-edges", false, true);
+        let grok = root.join("home/.grok");
+        // An explicit Cursor dir is honored even when missing.
+        for source in [CursorDirSource::CtxvizEnv, CursorDirSource::ConfigDirEnv] {
+            let cfg = root.join("cfg");
+            let got = resolve_state_dir(None, Ok((cfg.clone(), source)), || Some(grok.clone()), Path::is_dir);
+            assert_eq!(got.unwrap(), cfg.join("ctxviz"), "{source}");
+        }
+        // $XDG_CONFIG_HOME/cursor is not a Cursor setting: missing, the Grok
+        // home wins; present (an existing Cursor user), it is kept.
+        let xdg = root.join("xdg/cursor");
+        let got = resolve_state_dir(
+            None,
+            Ok((xdg.clone(), CursorDirSource::XdgConfigHome)),
+            || Some(grok.clone()),
+            Path::is_dir,
+        );
+        assert_eq!(got.unwrap(), grok.join("ctxviz"));
+        std::fs::create_dir_all(&xdg).unwrap();
+        let got = resolve_state_dir(
+            None,
+            Ok((xdg.clone(), CursorDirSource::XdgConfigHome)),
+            || Some(grok.clone()),
+            Path::is_dir,
+        );
+        assert_eq!(got.unwrap(), xdg.join("ctxviz"));
+        // Missing, with no Grok home either: the Cursor path as before.
+        let none = root.join("none/cursor");
+        let got = resolve_state_dir(None, Ok((none.clone(), CursorDirSource::XdgConfigHome)), || None, Path::is_dir);
+        assert_eq!(got.unwrap(), none.join("ctxviz"));
+        // An unresolvable Cursor dir stays an error, Grok home or not.
+        let got = resolve_state_dir(None, Err(anyhow::anyhow!("HOME is not set")), || Some(grok.clone()), Path::is_dir);
+        assert!(format!("{:#}", got.unwrap_err()).contains("HOME is not set"));
+        // An unresolvable Grok home falls back to the Cursor default.
+        let cursor = root.join("home/.cursor");
+        let got = resolve_state_dir(None, Ok((cursor.clone(), CursorDirSource::Home)), || None, Path::is_dir);
+        assert_eq!(got.unwrap(), cursor.join("ctxviz"));
+        // The Grok home is only resolved when it can matter.
+        let existing = state_matrix_root("session-state-lazy", true, false);
+        let c = existing.join("home/.cursor");
+        let got = resolve_state_dir(None, Ok((c.clone(), CursorDirSource::Home)), || panic!("resolved"), Path::is_dir);
+        assert_eq!(got.unwrap(), c.join("ctxviz"));
     }
 }

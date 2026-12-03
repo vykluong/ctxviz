@@ -9,7 +9,8 @@ use super::snapshot::{is_colored, render_text, render_tree, text_theme};
 use super::{StoreArgs, ThemeArgs};
 use crate::model::snapshot::{Snapshot, SnapshotOptions};
 use crate::render;
-use crate::store::{self, Store, WriteStamp};
+use crate::source::SessionStore;
+use crate::store::{self, WriteStamp};
 use crate::theme::Theme;
 use std::io::Write;
 use std::path::PathBuf;
@@ -42,17 +43,23 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     let mut stamp = WriteStamp::default();
     let mut root: Option<String> = None;
     loop {
-        let p = args.store.resolve()?;
+        // Polled every interval: the selection warning is printed only with
+        // the "watching" line, not on every poll.
+        let sel = args.store.resolve_selected()?;
+        let p = sel.path;
         let new_path = path.as_ref() != Some(&p);
         if new_path {
             eprintln!("watching {}", crate::text::sanitize_single_line(&p.display().to_string()));
+            if let Some(w) = &sel.warning {
+                eprintln!("ctxviz: warning: {w}");
+            }
             root = None;
         }
         let st = store::last_write(&p);
         if new_path || st != stamp || root.is_none() {
             stamp = st;
-            let s = Store::open(&p)?;
-            let id = s.latest_root_id()?;
+            let s = SessionStore::open(&p)?;
+            let id = s.session().latest_root_id()?;
             if id.is_some() && id != root {
                 if let Some(snap) = Snapshot::load(&s, opts)? {
                     if !emit(&args, &snap, &theme)? {

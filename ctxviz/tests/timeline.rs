@@ -186,6 +186,28 @@ fn synthetic_cache_written_on_first_load() {
 }
 
 #[test]
+fn cursor_status_line_rescans_a_cache_it_cannot_read_back() {
+    // As before the Grok source: the Cursor status line still shows the
+    // trend when the cache is over the cap or unreadable, at the cost of a
+    // scan per tick.
+    let (_fx, store) = synthetic_store("timeline-cursor-unreadable");
+    let full = Timeline::scan(&store).unwrap();
+    let (_dir, path) = temp_cache("cursor-oversized");
+    let big = vec![b' '; ctxviz::session::MAX_STATE_BYTES as usize + 1];
+    std::fs::write(&path, &big).unwrap();
+    for _ in 0..2 {
+        assert_eq!(Timeline::load_or_scan_cached_at(&store, &path).unwrap(), Some(full.clone()));
+    }
+    assert_eq!(Timeline::load(&path), Some(full.clone()), "a small cache replaces the oversized one");
+
+    let dir = path.with_file_name("dir.json");
+    std::fs::create_dir(&dir).unwrap();
+    for _ in 0..2 {
+        assert_eq!(Timeline::load_or_scan_cached_at(&store, &dir).unwrap(), Some(full.clone()));
+    }
+}
+
+#[test]
 fn incremental_equals_full_scan() {
     let (_fx, store) = synthetic_store("timeline-incremental");
     check_incremental(&store);

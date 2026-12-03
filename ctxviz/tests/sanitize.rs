@@ -146,6 +146,7 @@ fn hostile_snapshot(tree: Tree) -> Snapshot {
     let hostile_id = format!("id{CSI8}{OSC52}");
     Snapshot {
         store: PathBuf::from(format!("/tmp/{OSC52}/store.db")),
+        source: ctxviz::source::SourceKind::Cursor,
         agent_id: Some(format!("agent{CSI8}")),
         name: Some(format!("chat {}", all())),
         root_blob_id: Some("r".into()),
@@ -173,9 +174,12 @@ fn hostile_snapshot(tree: Tree) -> Snapshot {
                     max_tokens: 200_000,
                     categories: vec![(hostile_id.clone(), 40_000 * i as u64), ("conversation".into(), 10_000)],
                     compaction: false,
+                    ..Default::default()
                 })
                 .collect(),
             last_notified_band: None,
+            derived: false,
+            trimmed: false,
         }),
         meta: MetaRow {
             name: Some(all()),

@@ -1,9 +1,13 @@
-//! Snapshot JSON, same shape as `context_usage.py --json` plus `timeline`.
+//! Snapshot JSON, same shape as `context_usage.py --json` plus `timeline`,
+//! and `source: "grok"` for a Grok session. Cursor output carries no
+//! `source` key, so it still matches the Python reference byte for byte
+//! (`scripts/golden-diff.sh`).
 
 use crate::model::breakdown::BreakdownEntry;
 use crate::model::snapshot::Snapshot;
 use crate::model::timeline::Timeline;
 use crate::model::tree::Tree;
+use crate::source::SourceKind;
 use serde::Serialize;
 use std::fmt::Write as _;
 
@@ -11,6 +15,9 @@ use std::fmt::Write as _;
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotJson<'a> {
     pub store: String,
+    /// `"grok"` for a Grok session; absent for Cursor (see the module doc).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<&'static str>,
     pub agent_id: Option<&'a str>,
     pub name: Option<&'a str>,
     pub root_blob_id: Option<&'a str>,
@@ -27,6 +34,7 @@ impl<'a> From<&'a Snapshot> for SnapshotJson<'a> {
     fn from(s: &'a Snapshot) -> Self {
         SnapshotJson {
             store: s.store.to_string_lossy().into_owned(),
+            source: (s.source == SourceKind::Grok).then_some(SourceKind::Grok.as_str()),
             agent_id: s.agent_id.as_deref(),
             name: s.name.as_deref(),
             root_blob_id: s.root_blob_id.as_deref(),
