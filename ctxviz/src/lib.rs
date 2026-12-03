@@ -17,6 +17,7 @@ pub mod pb;
 pub mod render;
 pub mod schema;
 pub mod session;
+pub mod source;
 pub mod store;
 pub mod text;
 pub mod theme;

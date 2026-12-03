@@ -6,6 +6,7 @@
 
 use crate::model::breakdown::BreakdownEntry;
 use crate::model::categories::{self, SECTION_TAGS};
+use crate::source::SessionRef;
 use crate::store::Store;
 use crate::text::{sanitize_single_line, sanitize_terminal_text};
 use anyhow::Result;
@@ -435,6 +436,11 @@ fn title(s: &str) -> String {
 
 /// Build the explorer tree from the root's message ids and server breakdown.
 pub fn build_tree(store: &Store, message_ids: &[String], breakdown: &[BreakdownEntry]) -> Result<Tree> {
+    build_tree_in(store.into(), message_ids, breakdown)
+}
+
+/// [`build_tree`] over any session source.
+pub fn build_tree_in(session: SessionRef<'_>, message_ids: &[String], breakdown: &[BreakdownEntry]) -> Result<Tree> {
     let mut tree = Tree::default();
     let server: HashMap<&str, u64> = breakdown.iter().map(|c| (c.id.as_str(), c.estimated_tokens)).collect();
     for c in &categories::CATEGORIES {
@@ -454,7 +460,7 @@ pub fn build_tree(store: &Store, message_ids: &[String], breakdown: &[BreakdownE
     );
 
     for (i, bid) in message_ids.iter().enumerate() {
-        let Some(raw) = store.blob(bid)? else { continue };
+        let Some(raw) = session.message(bid)? else { continue };
         // Python would raise on a non-JSON message blob; skip it instead.
         let Ok(msg) = serde_json::from_slice::<Value>(&raw) else { continue };
         let parts = message_parts(&msg);

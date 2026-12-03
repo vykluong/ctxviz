@@ -13,7 +13,8 @@
 //! to a hashed name instead (see [`cache_path`]). Deleting the file resets it.
 
 use crate::model::breakdown;
-use crate::store::{self, Store};
+use crate::source::SessionRef;
+use crate::store;
 use crate::{pb, schema, session, text};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -76,8 +77,8 @@ pub fn cache_path(agent_id: &str) -> PathBuf {
     }
 }
 
-fn store_path_string(store: &Store) -> String {
-    store::abspath(&store.path).to_string_lossy().into_owned()
+fn store_path_string(session: SessionRef<'_>) -> String {
+    store::abspath(session.path()).to_string_lossy().into_owned()
 }
 
 /// Cheap pre-filter before the structural root test: message blobs are JSON.
@@ -108,12 +109,13 @@ fn created_at(data: &[u8]) -> Option<u64> {
 
 impl Timeline {
     /// Empty timeline bound to `store`, ready for a scan from rowid 0.
-    pub fn new(store: &Store) -> Timeline {
-        Timeline { version: CACHE_VERSION, store_path: Some(store_path_string(store)), ..Timeline::default() }
+    pub fn new<'a>(store: impl Into<SessionRef<'a>>) -> Timeline {
+        Timeline { version: CACHE_VERSION, store_path: Some(store_path_string(store.into())), ..Timeline::default() }
     }
 
     /// Full scan from rowid 0, no cache.
-    pub fn scan(store: &Store) -> Result<Timeline> {
+    pub fn scan<'a>(store: impl Into<SessionRef<'a>>) -> Result<Timeline> {
+        let store = store.into();
         let mut t = Timeline::new(store);
         t.extend(store)?;
         Ok(t)
@@ -123,7 +125,8 @@ impl Timeline {
     /// rowids (or rescan when stale), and save it back when it changed. An
     /// empty `agent_id` scans without a cache; an id that is not
     /// [`text::valid_id`] uses the hashed name from [`cache_path`].
-    pub fn load_or_scan(store: &Store, agent_id: &str) -> Result<Timeline> {
+    pub fn load_or_scan<'a>(store: impl Into<SessionRef<'a>>, agent_id: &str) -> Result<Timeline> {
+        let store = store.into();
         if agent_id.is_empty() {
             return Timeline::scan(store);
         }
@@ -132,7 +135,8 @@ impl Timeline {
 
     /// [`load_or_scan`](Self::load_or_scan) with an explicit cache file.
     /// Saving is best effort: a read-only state dir never fails the load.
-    pub fn load_or_scan_at(store: &Store, path: &Path) -> Result<Timeline> {
+    pub fn load_or_scan_at<'a>(store: impl Into<SessionRef<'a>>, path: &Path) -> Result<Timeline> {
+        let store = store.into();
         let cached = Timeline::load(path);
         let (mut t, from_cache) = match &cached {
             Some(c) if c.is_valid_for(store)? => (c.clone(), true),
@@ -165,7 +169,7 @@ impl Timeline {
     }
 
     /// Version, store path, createdAt and rowid range all agree with `store`.
-    fn is_valid_for(&self, store: &Store) -> Result<bool> {
+    fn is_valid_for(&self, store: SessionRef<'_>) -> Result<bool> {
         if self.version != CACHE_VERSION || self.store_path.as_deref() != Some(&store_path_string(store)) {
             return Ok(false);
         }
@@ -173,7 +177,7 @@ impl Timeline {
             return Ok(false);
         }
         let latest = match store.latest_root_id()? {
-            Some(id) => store.blob(&id)?,
+            Some(id) => store.root_blob(&id)?,
             None => None,
         };
         Ok(match latest.as_deref().and_then(created_at) {
@@ -186,12 +190,12 @@ impl Timeline {
     /// The store's latestRootBlobId is a checkpoint, or the twin of one, or
     /// carries no token details (so it never becomes a checkpoint). A missing
     /// root blob (meta updated before the root insert landed) also passes.
-    fn has_latest_root(&self, store: &Store) -> Result<bool> {
+    fn has_latest_root(&self, store: SessionRef<'_>) -> Result<bool> {
         let Some(id) = store.latest_root_id()? else { return Ok(true) };
         if self.checkpoints.iter().any(|c| c.root_id == id) {
             return Ok(true);
         }
-        let Some(data) = store.blob(&id)? else { return Ok(true) };
+        let Some(data) = store.root_blob(&id)? else { return Ok(true) };
         Ok(match root_key(&data) {
             Some(key) => self.checkpoints.iter().any(|c| c.key() == key),
             None => true,
@@ -199,7 +203,8 @@ impl Timeline {
     }
 
     /// Append checkpoints from rows with rowid > last_rowid; returns how many.
-    pub fn extend(&mut self, store: &Store) -> Result<usize> {
+    pub fn extend<'a>(&mut self, store: impl Into<SessionRef<'a>>) -> Result<usize> {
+        let store = store.into();
         let mut seen: HashSet<(usize, u64)> = self.checkpoints.iter().map(Checkpoint::key).collect();
         let before = self.checkpoints.len();
         store.for_each_row(self.last_rowid, |row| {

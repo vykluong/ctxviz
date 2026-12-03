@@ -1,11 +1,12 @@
-//! Snapshot: everything the renderers need, built from one Store read.
+//! Snapshot: everything the renderers need, built from one session read.
 
-use crate::model::breakdown::{self, BreakdownEntry};
+use crate::model::breakdown::BreakdownEntry;
 use crate::model::timeline::Timeline;
 use crate::model::tree::{self, Tree};
-use crate::store::{MetaRow, Store};
+use crate::source::{SessionHead, SessionRef};
+use crate::store::MetaRow;
 use crate::text::sanitize_single_line;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -57,24 +58,22 @@ pub fn round1(x: f64) -> f64 {
 impl Snapshot {
     /// meta -> latestRootBlobId -> root blob -> field 5. `Ok(None)` when the
     /// chat has no checkpoint yet (or the root insert has not landed).
-    pub fn load(store: &Store, opts: SnapshotOptions) -> Result<Option<Snapshot>> {
-        let meta = store.meta()?;
-        let root_id = meta.latest_root_blob_id.clone().unwrap_or_default();
-        let Some(root) = store.blob(&root_id)? else { return Ok(None) };
-        let info = breakdown::decode_root(&root).context("decoding latest root blob")?;
+    pub fn load<'a>(session: impl Into<SessionRef<'a>>, opts: SnapshotOptions) -> Result<Option<Snapshot>> {
+        let session = session.into();
+        let Some(SessionHead { meta, root: info }) = session.head()? else { return Ok(None) };
         let td = info.details.unwrap_or_default();
         let tree =
-            if opts.tree { tree::build_tree(store, &info.message_ids, &td.categories)? } else { Tree::default() };
+            if opts.tree { tree::build_tree_in(session, &info.message_ids, &td.categories)? } else { Tree::default() };
         let timeline = if opts.timeline {
             let agent = meta.agent_id.clone().unwrap_or_default();
-            Some(Timeline::load_or_scan(store, &agent)?)
+            Some(Timeline::load_or_scan(session, &agent)?)
         } else {
             None
         };
         let (used, max) = (td.used_tokens, td.max_tokens);
         let meta = display_meta(meta);
         Ok(Some(Snapshot {
-            store: store.path.clone(),
+            store: session.path().to_path_buf(),
             agent_id: clean(&meta.agent_id),
             name: meta.name.clone(),
             root_blob_id: meta.latest_root_blob_id.clone(),
