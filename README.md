@@ -94,6 +94,8 @@ The branch is read from `.git/HEAD`. The diff counts come from `git diff --short
 Claude Opus 5.5  ‹Medium›  ~/code/app  git:main                             trend ▁▁▂▂▃▅▅▆▆▇▇█ Δ +198
 ```
 
+The default wide layout has no trend, for Grok and Cursor alike. To see the sparkline of recent checkpoints and the last `Δ`, use `--layout classic` or `--rows 1` in the command, for example `command = "/absolute/path/to/ctxviz statusline --layout classic"` in `[ui.status_line]`, and restart `grok`.
+
 The glyph after the classic percent shows the usage band, and the percent text takes the same color:
 
 | Glyph | Band | Remaining context |
@@ -335,7 +337,7 @@ The selection rule:
 - A Grok session belongs to a workspace when one of the `workspacePaths` in its `meta.json` names exactly that dir (compared as recorded and canonicalized); a parent or child does not count. A Cursor chat belongs to it when it lives under the workspace's project hash.
 - Sessions rank by their last write: for Grok the later of `updatedAtMs` and the store's file times, for Cursor the file times. A tie goes to Grok.
 - When nothing matches, the error suggests `--latest` and, when Grok sessions exist in a parent or subdirectory of the workspace, counts them and names the nearest.
-- At most the first 10,000 entries of the Grok sessions dir are examined. Past that, the Grok session recorded in `current.json` is also checked directly, the selecting commands print a warning on stderr with the session they pick, and a "nothing found" error says the scan stopped and suggests `--chat <id>`.
+- At most the first 10,000 entries of the Grok sessions dir are examined. Past that, the Grok session recorded in `current.json` is also checked directly, `snapshot`, `watch`, and a pinned `tui` (`--cwd` or `--latest`) print a warning on stderr with the session they pick (an unpinned `tui` follows the status line's session and prints no such warning), and a "nothing found" error says the scan stopped and suggests `--chat <id>`.
 - With `--chat`, `--source` is a constraint and `CTXVIZ_SOURCE` only a preference. A `--chat` path whose source conflicts with `--source` is an error; one that conflicts with `CTXVIZ_SOURCE` is used anyway, so an inherited variable never blocks an explicit file. A `--chat` id is looked up only in the `--source` source; with only `CTXVIZ_SOURCE`, in that source first and then the other. With `--chat` and no `--source`, an invalid `CTXVIZ_SOURCE` is ignored; without `--chat` it is an error, and an invalid `--source` is always one.
 
 A session id must match `[A-Za-z0-9._-]{1,128}` and must not start with a dot; anything else is rejected unless it names an existing file or session dir, which is opened directly. The same rule applies to the status line payload's `session_id`.
@@ -421,6 +423,7 @@ See [SECURITY.md](SECURITY.md) for the threat model, accepted risks, and how to 
 - **The TUI or `ctxviz open` cannot find the session.** Run `ctxviz doctor` from the same shell. Its `WARN:` lines name the cause, for example a shell that resolves a different Grok home than the agent (set `CTXVIZ_GROK_DIR`), no `[ui.status_line]` in `config.toml`, or a status line command that points at another binary. See [Diagnose setup and a store](#diagnose-setup-and-a-store).
 - **Not sure which build is installed.** `ctxviz --version` shows the commit it was built from: `ctxviz 0.3.0-rc.1 (<commit>)`, `(<commit>-dirty)` when the checkout had uncommitted changes, or `(unknown)` when built without git. Compare it with `git rev-parse --short=10 HEAD` in your checkout to tell whether the installed binary is the one you built; reinstall with `cargo install --path ctxviz --locked --force`.
 - **The timeline shows more points than turns.** The Grok turns could not be matched exactly to the roots, so the timeline shows one point per model call. See [What differs for Grok](#what-differs-for-grok).
+- **Empty `session.sqlite-wal` and a `session.sqlite-shm` appeared in a closed session's dir.** ctxviz opened the store read-only, and SQLite needs both files to read a WAL-mode database, so it creates them when they are missing. They are harmless and Grok uses the same files. See [Privacy and security](#privacy-and-security).
 - **Numbers look wrong after an agent upgrade.** Run `ctxviz doctor` and compare its store report with [`docs/grok-store-format.md`](docs/grok-store-format.md).
 
 ## Cursor CLI (deprecated)

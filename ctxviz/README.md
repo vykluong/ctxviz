@@ -40,7 +40,8 @@ row 1 is the model, the parameter badge, a full-width category bar,
 `~used/max`, and the session duration; row 2 is the workspace path,
 `git:branch`, diff counts, and a right-aligned top-3 legend. The `classic`
 layout puts the bar, percent, and legend on row 1 and the model, workspace,
-branch, sparkline of recent checkpoints, and last delta on row 2. When the
+branch, sparkline of recent checkpoints, and last delta on row 2; the
+trend appears only in `classic` and `--rows 1`, never in `wide`. When the
 store or its latest root is missing (a new session with no finished turn
 yet) it renders from the payload's `context_window` and exits 0. On a store
 error a Grok status line logs to stderr and still renders the payload-only
