@@ -107,7 +107,8 @@ Options:
 session dir; or a path to `session.sqlite` or `store.db`), `--cwd
 <workspace>` (newest session there, default the current directory),
 `--latest` (most recently written session anywhere), and `--source
-cursor|grok` (env `CTXVIZ_SOURCE`; default both). A Grok session belongs to
+cursor|grok` (env `CTXVIZ_SOURCE`, ignored with `--chat` when invalid;
+default both). A Grok session belongs to
 a workspace when its `meta.json` `workspacePaths` names that exact dir;
 ranking uses the later of `updatedAtMs` and the file times, and a tie goes
 to Grok. An id passed to `--chat` (and a payload `session_id`) must match

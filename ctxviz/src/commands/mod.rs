@@ -35,14 +35,20 @@ pub struct StoreArgs {
 }
 
 impl StoreArgs {
-    /// The session database to open: `--source`, else `CTXVIZ_SOURCE` (an
-    /// invalid value is an error here), then [`select_session`].
+    /// The session database to open: `--source`, else `CTXVIZ_SOURCE`, then
+    /// [`select_session`]. An invalid `CTXVIZ_SOURCE` is an error, except
+    /// with `--chat` and no `--source` flag: an explicit `--chat` wins over
+    /// the environment, so the bad value is ignored (the Kitty split launches
+    /// `tui --chat <store>` with the parent's environment).
     pub fn resolve(&self) -> anyhow::Result<PathBuf> {
         let cwd = match &self.cwd {
             Some(c) => c.clone(),
             None => std::env::current_dir()?,
         };
-        let source = self.source_kind()?;
+        let source = match self.source_kind() {
+            Err(_) if self.chat.is_some() && self.source.is_none() => None,
+            r => r?,
+        };
         select_session(&Selection {
             chat: self.chat.as_deref(),
             cwd: &cwd,

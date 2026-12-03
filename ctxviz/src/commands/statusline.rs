@@ -100,8 +100,9 @@ pub const SOURCE_ENV: &str = "CTXVIZ_SOURCE";
 /// Parse `CTXVIZ_SOURCE`: `None` when unset or blank, case-insensitive
 /// `cursor`/`grok`, else an error. The status line logs the error and ignores
 /// the value, so a bad env never blanks the row; session selection (`snapshot`,
-/// `tui`, and the rest) fails on it. An invalid `--source` is a usage error,
-/// like any other bad flag.
+/// `tui`, and the rest) fails on it, unless `--chat` is given without
+/// `--source` (see [`super::StoreArgs::resolve`]). An invalid `--source` is a
+/// usage error, like any other bad flag.
 pub fn parse_source_env(value: Option<&str>) -> Result<Option<SourceKind>> {
     let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
     [SourceKind::Cursor, SourceKind::Grok]

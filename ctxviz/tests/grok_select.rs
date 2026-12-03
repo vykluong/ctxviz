@@ -332,6 +332,16 @@ fn chat_id_wins_over_a_same_named_local_folder() {
     assert_eq!(h.snapshot(&["--chat", c.to_str().unwrap()], &[("CTXVIZ_SOURCE", "grok")]).as_deref(), Ok(CURSOR));
     assert_eq!(h.snapshot(&["--chat", g.to_str().unwrap()], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(GROK));
     assert_eq!(h.snapshot(&["--chat", "local"], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(GROK));
+    // An invalid CTXVIZ_SOURCE is ignored with --chat (path or id), but
+    // stays an error without it, and an invalid --source flag is an error.
+    for chat in [c.to_str().unwrap(), g.to_str().unwrap(), GROK, CURSOR] {
+        let want = if chat == c.to_str().unwrap() || chat == CURSOR { CURSOR } else { GROK };
+        assert_eq!(h.snapshot(&["--chat", chat], &[("CTXVIZ_SOURCE", "bogus")]).as_deref(), Ok(want), "{chat}");
+    }
+    let err = h.snapshot(&["--latest"], &[("CTXVIZ_SOURCE", "bogus")]).unwrap_err();
+    assert!(err.contains("is not cursor or grok"), "{err}");
+    let err = h.snapshot(&["--chat", GROK, "--source", "bogus"], &[]).unwrap_err();
+    assert!(err.contains("bogus"), "{err}");
     // The flag still wins over the env and still conflicts.
     let err = h.snapshot(&["--chat", g.to_str().unwrap(), "--source", "cursor"], &[("CTXVIZ_SOURCE", "grok")]);
     assert!(err.unwrap_err().contains("is a Grok session, but --source is Cursor"));

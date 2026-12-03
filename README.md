@@ -233,7 +233,7 @@ Keys:
 
 The explorer stays between 24 columns and 80% of the width. The width you set with `[` and `]` is remembered in `tui.json` in the [state dir](#files-ctxviz-writes) for the next run, and `--split` overrides it.
 
-Without `--chat`, `--cwd`, or `--latest` the TUI follows the session in `current.json`, which the status line writes, and switches when the status line moves to another session. When that session is gone it picks the newest session of the same workspace, never one of another project. Before the status line has run at all, it shows the most recently written session anywhere. With `--source` (or `CTXVIZ_SOURCE`) it follows only sessions of that source: when `current.json` records a session of the other source, it shows the newest session of the given source in the recorded workspace, and it does not switch to sessions of the other source. An invalid `CTXVIZ_SOURCE` is an error. Any of the three flags pins the session instead.
+Without `--chat`, `--cwd`, or `--latest` the TUI follows the session in `current.json`, which the status line writes, and switches when the status line moves to another session. When that session is gone it picks the newest session of the same workspace, never one of another project. Before the status line has run at all, it shows the most recently written session anywhere. With `--source` (or `CTXVIZ_SOURCE`) it follows only sessions of that source: when `current.json` records a session of the other source, it shows the newest session of the given source in the recorded workspace, and it does not switch to sessions of the other source. An invalid `CTXVIZ_SOURCE` is an error (with `--chat` it is ignored). Any of the three flags pins the session instead.
 
 ### 4. Kitty: one key to open the explorer next to the agent
 
@@ -335,7 +335,7 @@ The selection rule:
 - A Grok session belongs to a workspace when one of the `workspacePaths` in its `meta.json` names exactly that dir (compared as recorded and canonicalized); a parent or child does not count. A Cursor chat belongs to it when it lives under the workspace's project hash.
 - Sessions rank by their last write: for Grok the later of `updatedAtMs` and the store's file times, for Cursor the file times. A tie goes to Grok.
 - When nothing matches, the error suggests `--latest` and, when Grok sessions exist in a parent or subdirectory of the workspace, counts them and names the nearest.
-- A `--chat` path whose source conflicts with `--source` is an error. One that conflicts with `CTXVIZ_SOURCE` is used anyway, so an inherited variable never blocks an explicit file.
+- A `--chat` path whose source conflicts with `--source` is an error. One that conflicts with `CTXVIZ_SOURCE` is used anyway, so an inherited variable never blocks an explicit file. With `--chat` and no `--source`, an invalid `CTXVIZ_SOURCE` is ignored; without `--chat` it is an error, and an invalid `--source` is always one.
 
 A session id must match `[A-Za-z0-9._-]{1,128}` and must not start with a dot; anything else is rejected unless it names an existing file or session dir, which is opened directly. The same rule applies to the status line payload's `session_id`.
 
