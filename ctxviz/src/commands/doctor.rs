@@ -89,7 +89,8 @@ impl Setup {
 struct Lines<'a> {
     out: &'a mut dyn Write,
     warns: usize,
-    /// Report a missing Cursor setup as INFO: Grok is the configured agent.
+    /// Report a missing Cursor setup as INFO: Grok is the configured agent
+    /// and the Cursor dir is the unconfigured default.
     cursor_optional: bool,
 }
 
@@ -182,12 +183,17 @@ pub fn setup_report(out: &mut impl Write, s: &Setup) -> anyhow::Result<usize> {
 }
 
 /// [`setup_report`] followed by the Grok section. A missing Cursor setup is
-/// INFO when Grok's status line runs this binary and Cursor's does not.
+/// INFO when Grok's status line runs this binary, Cursor's does not, and the
+/// Cursor dir is the default `~/.cursor`. A dir chosen by a variable
+/// (`$CTXVIZ_CURSOR_DIR`, `$CURSOR_CONFIG_DIR`, `$XDG_CONFIG_HOME`) says the
+/// user means Cursor to work there, and a dir that cannot be resolved at all
+/// is an error: both keep every Cursor WARN.
 pub fn full_setup_report(out: &mut impl Write, s: &Setup, g: &GrokSetup) -> anyhow::Result<usize> {
     let grok_home = g.home.as_ref().ok().map(|(d, _)| d.as_path());
     let grok_ok = grok_home.is_some_and(|h| matches!(grok_status_line(&grok_config(h), s, g), GrokLine::RunsThis));
+    let cursor_default = matches!(s.cursor, Ok((_, CursorDirSource::Home)));
     let cursor_ok = s.cursor.as_ref().is_ok_and(|(d, _)| cursor_runs_this(s, d));
-    let mut l = Lines { out, warns: 0, cursor_optional: grok_ok && !cursor_ok };
+    let mut l = Lines { out, warns: 0, cursor_optional: grok_ok && cursor_default && !cursor_ok };
     cursor_report(&mut l, s)?;
     writeln!(l.out)?;
     grok_report(&mut l, s, g)?;
@@ -449,20 +455,39 @@ enum GrokConfig {
     Parsed(toml::Table),
 }
 
+/// `O_NONBLOCK`, so opening a FIFO does not wait for a writer.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const O_NONBLOCK: i32 = 0x0004;
+
 fn grok_config(home: &Path) -> GrokConfig {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let path = home.join("config.toml");
-    let Ok(meta) = std::fs::metadata(&path) else {
-        // A dangling symlink exists but does not resolve.
-        let exists = std::fs::symlink_metadata(&path).is_ok();
-        return if exists { GrokConfig::NotAFile } else { GrokConfig::Missing };
+    // Open first and check the handle, so the file read is the file checked.
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink exists but does not resolve.
+            let exists = std::fs::symlink_metadata(&path).is_ok();
+            return if exists { GrokConfig::NotAFile } else { GrokConfig::Missing };
+        }
+        Err(_) => return GrokConfig::Unreadable,
     };
+    let Ok(meta) = file.metadata() else { return GrokConfig::Unreadable };
     if !meta.is_file() {
         return GrokConfig::NotAFile;
     }
     if meta.len() > session::MAX_STATE_BYTES {
         return GrokConfig::Unreadable;
     }
-    let Some(bytes) = session::read_capped(&path) else { return GrokConfig::Unreadable };
+    let mut bytes = Vec::new();
+    if file.take(session::MAX_STATE_BYTES + 1).read_to_end(&mut bytes).is_err()
+        || bytes.len() as u64 > session::MAX_STATE_BYTES
+    {
+        return GrokConfig::Unreadable;
+    }
     let Ok(text) = String::from_utf8(bytes) else { return GrokConfig::Invalid("not UTF-8".into()) };
     match toml::from_str::<toml::Table>(&text) {
         Ok(t) => GrokConfig::Parsed(t),
@@ -576,6 +601,12 @@ fn quoted(s: &str) -> String {
     }
 }
 
+/// A path for display in the Grok section, through [`quoted`]: the shared
+/// sanitizer leaves bidi controls, which Debug quoting escapes.
+fn quoted_path(p: &Path) -> String {
+    quoted(&p.to_string_lossy())
+}
+
 /// `s` as a TOML basic string.
 fn toml_string(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
@@ -653,15 +684,15 @@ fn grok_config_report(l: &mut Lines, s: &Setup, g: &GrokSetup, home: &Path) -> s
             l.warn(&format!("{sl} in {p} runs this binary as {}, without the statusline subcommand", quoted(&c)))?
         }
         GrokLine::OtherCtxviz(path) => {
-            let exe = s.exe.as_deref().map(|e| e.display().to_string()).unwrap_or_default();
-            l.warn(&format!("{sl} in {p} runs {}, not this binary {exe}", path.display()))?
+            let exe = s.exe.as_deref().map(quoted_path).unwrap_or_default();
+            l.warn(&format!("{sl} in {p} runs {}, not this binary {exe}", quoted_path(&path)))?
         }
         GrokLine::Other(c) => l.info(&format!(
             "{sl} in {p} runs {}, not this binary directly (a wrapper script or another program)",
             quoted(&c)
         ))?,
         GrokLine::ExeUnknown(path) => {
-            l.info(&format!("{sl} in {p} runs {}; this binary's path is unknown", path.display()))?
+            l.info(&format!("{sl} in {p} runs {}; this binary's path is unknown", quoted_path(&path)))?
         }
     }
     restart(l)

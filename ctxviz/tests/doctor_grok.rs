@@ -224,7 +224,61 @@ fn bare_name_and_tilde_resolve_to_this_binary() {
     grok_config(&home, &status_line(&format!("{} statusline", other.display())));
     let (code, text) = doctor(&home, &[]);
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains(&format!("runs {}, not this binary {BIN}", other.display())), "{text}");
+    assert!(text.contains(&format!("runs \"{}\", not this binary \"{BIN}\"", other.display())), "{text}");
+}
+
+#[test]
+fn explicit_cursor_override_keeps_warnings_with_grok() {
+    let (root, home) = home("doctor-grok-explicit");
+    grok_config(&home, &status_line(&format!("{BIN} statusline")));
+    let missing = root.join("no/such/cursor");
+    let xdg = root.join("xdg");
+    let empty = root.join("empty-cursor");
+    std::fs::create_dir_all(&empty).unwrap();
+    let cases: [(&str, &std::ffi::OsStr, &str); 5] = [
+        ("CTXVIZ_CURSOR_DIR", "relative/x".as_ref(), "WARN: no cursor dir: "),
+        ("CTXVIZ_CURSOR_DIR", missing.as_os_str(), "is not a directory"),
+        ("CURSOR_CONFIG_DIR", missing.as_os_str(), "is not a directory"),
+        ("XDG_CONFIG_HOME", xdg.as_os_str(), "is not a directory"),
+        // An existing explicit dir with nothing in it: the missing pieces WARN too.
+        ("CTXVIZ_CURSOR_DIR", empty.as_os_str(), "cli-config.json is missing, so no statusLine"),
+    ];
+    for (k, v, want) in cases {
+        let (code, text) = doctor(&home, &[(k, v)]);
+        assert_eq!(code, 1, "{k}={v:?}: {text}");
+        let line = text.lines().find(|l| l.contains(want)).unwrap_or_else(|| panic!("{k}={v:?}: {text}"));
+        assert!(line.starts_with("WARN: "), "{k}={v:?}: {text}");
+        assert!(!text.contains("INFO: cursor dir") && !text.contains("INFO: chats dir"), "{k}={v:?}: {text}");
+        assert!(grok_section(&text).contains("runs this binary"), "{k}={v:?}: {text}");
+    }
+    assert!(!missing.exists() && !xdg.exists());
+}
+
+#[test]
+fn bidi_controls_in_paths_are_escaped() {
+    let (root, home) = home("doctor-grok-bidi");
+    cursor_configured(&home);
+    let other = root.join("a\u{202e}b/ctxviz");
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    std::fs::write(&other, b"").unwrap();
+    grok_config(&home, &status_line(&format!("{} statusline", other.display())));
+    let (code, text) = doctor(&home, &[]);
+    assert_eq!(code, 1, "{text}");
+    assert!(!text.contains('\u{202e}'), "{text:?}");
+    assert!(grok_section(&text).contains("a\\u{202e}b/ctxviz\", not this binary"), "{text}");
+}
+
+#[test]
+fn fifo_config_does_not_block() {
+    let (_root, home) = home("doctor-grok-fifo");
+    cursor_configured(&home);
+    let path = home.join(".grok/config.toml");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let ok = Command::new("/usr/bin/mkfifo").arg(&path).status().unwrap().success();
+    assert!(ok);
+    let (code, text) = doctor(&home, &[]);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("WARN: ") && text.contains("config.toml is not a regular file"), "{text}");
 }
 
 #[test]
