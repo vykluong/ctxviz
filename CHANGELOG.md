@@ -6,7 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.3.0-rc.1] - 2026-12-02
+## [0.3.0] - 2026-12-02
 
 Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is deprecated: its sessions are still read, but it gets no new work.
 
