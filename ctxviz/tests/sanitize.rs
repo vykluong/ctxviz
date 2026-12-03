@@ -178,6 +178,7 @@ fn hostile_snapshot(tree: Tree) -> Snapshot {
                 .collect(),
             last_notified_band: None,
             derived: false,
+            trimmed: false,
         }),
         meta: MetaRow {
             name: Some(all()),

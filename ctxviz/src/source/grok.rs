@@ -175,17 +175,59 @@ pub fn read_session_meta(session_dir: &Path) -> Option<SessionMeta> {
     Some(SessionMeta { updated_at_ms, workspace_paths })
 }
 
+/// `O_NONBLOCK`, so opening a FIFO does not wait for a writer.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const O_NONBLOCK: i32 = 0x0004;
+
+/// `O_NOFOLLOW`, so a symlink in the last path component fails the open.
+/// Its value differs by Linux architecture; where it is not listed here the
+/// flag is left out and only the handle checks below apply.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64", target_arch = "s390x")
+))]
+const O_NOFOLLOW: i32 = 0o400000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc", target_arch = "powerpc64")
+))]
+const O_NOFOLLOW: i32 = 0o100000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "s390x",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+const O_NOFOLLOW: i32 = 0;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const O_NOFOLLOW: i32 = 0x0100;
+
 /// `<session dir>/<name>` when it is a regular file of at most `cap` bytes;
-/// `None` when missing, not a regular file, unreadable, or larger.
+/// `None` when missing, a symlink, not a regular file, unreadable, or larger.
+/// The file is opened once (no-follow, non-blocking, so a FIFO cannot block
+/// it) and the checks run on the open handle, so the bytes read are the file
+/// checked.
 fn read_sidecar(session_dir: &Path, name: &str, cap: u64) -> Option<Vec<u8>> {
     use std::io::Read;
-    let path = session_dir.join(name);
-    // Checked before the open, so a FIFO cannot block it.
-    let md = std::fs::metadata(&path).ok()?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .open(session_dir.join(name))
+        .ok()?;
+    let md = f.metadata().ok()?;
     if !md.is_file() || md.len() > cap {
         return None;
     }
-    let f = std::fs::File::open(&path).ok()?;
     let mut buf = Vec::new();
     f.take(cap + 1).read_to_end(&mut buf).ok()?;
     (buf.len() as u64 <= cap).then_some(buf)
@@ -207,7 +249,7 @@ pub const MAX_TURNS: usize = 10_000;
 /// kept except a turn id that is [`text::valid_id`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UsageTurn {
-    /// `turnNumber`.
+    /// `turnNumber`, for display only: it is not used to order turns.
     pub number: u64,
     /// `turnId`, when it is a [`text::valid_id`].
     pub id: Option<String>,
@@ -218,19 +260,38 @@ pub struct UsageTurn {
     pub model_calls: u64,
 }
 
+/// The turns of a `usage.json`, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageTurns {
+    pub turns: Vec<UsageTurn>,
+    /// Every turn of the session is here: no entry was skipped, none was
+    /// dropped by the [`MAX_TURNS`] cap, turn numbers start at 1 (or 0) and
+    /// grow in order, and
+    /// `session.turnCount` (when present) matches the entry count. Only a complete list can be matched
+    /// to the roots one to one.
+    pub complete: bool,
+}
+
 /// Read `<session dir>/usage.json` defensively: `None` when it is missing,
 /// not a regular file, larger than [`MAX_USAGE_JSON_BYTES`], not JSON, or has
-/// no `turns` array. Entries without a numeric `turnNumber` are skipped; the
-/// rest are sorted by it (a repeated number keeps the last entry), and only
-/// the last [`MAX_TURNS`] are kept. A field of the wrong type reads as absent
+/// no `turns` array. Entries without a numeric `turnNumber` are skipped.
+///
+/// Order: Grok appends turns in order, and a resumed session continues the
+/// numbering with the same `turnId`s (see the capture in the module docs of
+/// [`crate::model::timeline`]), but turn numbers are not trusted to order or
+/// identify turns. File order is kept, then, when every entry has an
+/// `endedAt`, entries are stably sorted by it. A repeated `turnId` keeps its
+/// last entry; entries are never merged by number. Numbers that do not
+/// start at 1 (or 0) or do not grow in the resulting order make the list
+/// incomplete (see [`UsageTurns::complete`]). Only the last
+/// [`MAX_TURNS`] are kept. A field of the wrong type reads as absent
 /// (counts as 0).
-pub fn read_usage_turns(session_dir: &Path) -> Option<Vec<UsageTurn>> {
+pub fn read_usage_turns(session_dir: &Path) -> Option<UsageTurns> {
     let buf = read_sidecar(session_dir, USAGE_JSON, MAX_USAGE_JSON_BYTES)?;
     let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     let num = |t: &serde_json::Value, k: &str| t.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
-    let mut turns: Vec<UsageTurn> = v
-        .get("turns")?
-        .as_array()?
+    let entries = v.get("turns")?.as_array()?;
+    let mut turns: Vec<UsageTurn> = entries
         .iter()
         .filter_map(|t| {
             Some(UsageTurn {
@@ -243,30 +304,38 @@ pub fn read_usage_turns(session_dir: &Path) -> Option<Vec<UsageTurn>> {
             })
         })
         .collect();
-    turns.sort_by_key(|t| t.number);
-    // Keep the last entry of a repeated number.
+    let mut complete = turns.len() == entries.len();
+    if turns.iter().all(|t| t.ended_at_ms.is_some()) {
+        turns.sort_by_key(|t| t.ended_at_ms);
+    }
+    // Keep the last entry of a repeated turn id.
+    let mut seen = std::collections::HashSet::new();
     turns.reverse();
-    turns.dedup_by_key(|t| t.number);
+    turns.retain(|t| t.id.as_ref().is_none_or(|id| seen.insert(id.clone())));
     turns.reverse();
+    // Grok numbers turns on across a resume; a number that does not grow in
+    // this order (a restart, a rewrite, a missing end time) is not trusted.
+    complete &= turns.windows(2).all(|w| w[0].number < w[1].number);
+    // Grok numbers the first turn 1: a list that starts later lost its head.
+    complete &= turns.first().is_none_or(|t| t.number <= 1);
+    if let Some(count) = v.get("session").and_then(|s| s.get("turnCount")).and_then(serde_json::Value::as_u64) {
+        complete &= count == turns.len() as u64;
+    }
     let start = turns.len().saturating_sub(MAX_TURNS);
-    Some(turns.split_off(start))
+    complete &= start == 0;
+    Some(UsageTurns { turns: turns.split_off(start), complete })
 }
 
 /// Read `<session dir>/grok-compactions`: the turn ids of compactions, one
 /// per line. `None` when missing, not a regular file, or larger than
 /// [`MAX_COMPACTIONS_BYTES`]; lines that are not a [`text::valid_id`] are
-/// skipped, and at most [`MAX_TURNS`] ids are kept.
+/// skipped, and only the last (newest) [`MAX_TURNS`] ids are kept.
 pub fn read_compactions(session_dir: &Path) -> Option<std::collections::HashSet<String>> {
     let buf = read_sidecar(session_dir, COMPACTIONS_FILE, MAX_COMPACTIONS_BYTES)?;
-    Some(
-        String::from_utf8_lossy(&buf)
-            .lines()
-            .map(str::trim)
-            .filter(|l| text::valid_id(l))
-            .take(MAX_TURNS)
-            .map(str::to_owned)
-            .collect(),
-    )
+    let body = String::from_utf8_lossy(&buf);
+    let ids: Vec<&str> = body.lines().map(str::trim).filter(|l| text::valid_id(l)).collect();
+    let start = ids.len().saturating_sub(MAX_TURNS);
+    Some(ids[start..].iter().map(|s| (*s).to_owned()).collect())
 }
 
 /// Milliseconds since the epoch for an RFC 3339 timestamp such as

@@ -369,7 +369,9 @@ fn timeline_extras(store: &SessionStore, store_path: &Path, usage: &Usage) -> Re
         .and_then(Path::file_name)
         .and_then(|s| s.to_str())
         .context("store path has no agent id dir")?;
-    let tl = Timeline::load_or_scan(store, agent_id)?;
+    // No trend when the cache cannot be kept (a read-only state dir), rather
+    // than a full scan on every tick.
+    let Some(tl) = Timeline::load_or_scan_cached(store, agent_id)? else { return Ok((Trend::default(), None)) };
     // The shown series (Grok: one point per turn); `tl` stays the raw cache.
     let view = tl.clone().view(store);
 

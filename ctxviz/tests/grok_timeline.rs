@@ -86,13 +86,21 @@ fn a_running_turn_keeps_its_roots_after_the_last_recorded_turn() {
     let home = TempDir::new("grok-tl-running");
     let b = grok_turns_session(&home);
     let mut turns = st::TURNS.to_vec();
-    turns.retain(|t| t.number <= 2);
-    b.usage_json(&turns).compactions(&[]);
+    turns.retain(|t| t.number <= 3);
+    b.usage_json(&turns).compactions(&[st::COMPACTION_ID]);
     let v = view(&b.finish());
     assert_eq!(
         series(&v),
-        vec![(Some(1), 1000, false), (Some(2), 1800, false), (None, 1800, true), (None, 1200, false)]
+        vec![(Some(1), 1000, false), (Some(2), 1800, false), (Some(3), 1800, true), (None, 1200, false)]
     );
+
+    // Two segments past the last recorded turn: not provably a running turn
+    // (it could be a shift), so the root series.
+    let home = TempDir::new("grok-tl-running-two");
+    let b = grok_turns_session(&home);
+    turns.retain(|t| t.number <= 2);
+    b.usage_json(&turns).compactions(&[]);
+    assert_eq!(series(&view(&b.finish())), SEGMENTS);
 }
 
 #[test]
@@ -181,12 +189,14 @@ fn without_root_usage_the_turns_alone_give_the_series() {
 #[test]
 fn turn_ids_and_times_are_checked_not_trusted() {
     let hostile = "\u{1b}]0;pwn\u{7}\u{202e}";
-    let turns: Vec<GrokTurn> =
+    // In file order: with one end time unusable, file order decides.
+    let mut turns: Vec<GrokTurn> =
         st::TURNS.iter().map(|t| GrokTurn { id: if t.number == 1 { "bad\u{1b}[31m" } else { t.id }, ..*t }).collect();
+    turns.sort_by_key(|t| t.number);
     let home = TempDir::new("grok-tl-hostile-ids");
     let b = grok_turns_session(&home);
     let mut usage = common::grok_usage_json(&turns);
-    usage["turns"][1]["endedAt"] = serde_json::json!(format!("2025-01-02T03:04:05Z{hostile}"));
+    usage["turns"][0]["endedAt"] = serde_json::json!(format!("2025-01-02T03:04:05Z{hostile}"));
     b.sidecar("usage.json", usage.to_string().as_bytes()).compactions(&[st::COMPACTION_ID]);
     let v = view(&b.finish());
     // The bad id only matters for compaction matching; the bad time is dropped.
@@ -287,4 +297,264 @@ fn grok_status_line_shows_the_turn_trend_from_the_cache() {
     assert!(!saved.derived);
     let again = run(&root, &args, Some(&payload));
     assert_eq!(again.stdout, text.as_bytes());
+}
+
+/// A valid turn id for turn `n`.
+fn tid(n: u64) -> String {
+    format!("00000000-d0d0-4000-8000-{n:012}")
+}
+
+/// An `endedAt` `min` minutes after 03:00.
+fn at(min: u64) -> String {
+    format!("2025-01-02T{:02}:{:02}:00Z", 3 + min / 60, min % 60)
+}
+
+/// `(number, id, endedAt, calls)` entries: `(number, id number, minute, calls)`.
+fn entries(spec: &[(u64, u64, u64, u64)]) -> Vec<(u64, String, String, u64)> {
+    spec.iter().map(|&(n, id, min, calls)| (n, tid(id), at(min), calls)).collect()
+}
+
+fn write_usage(b: &GrokSessionBuilder, spec: &[(u64, u64, u64, u64)], turn_count: Option<usize>) {
+    b.sidecar("usage.json", common::grok_usage_entries(&entries(spec), turn_count).to_string().as_bytes());
+}
+
+/// [`st::ROOTS`] with turns as a resumed session writes them: file order,
+/// numbers going on after the resume, the compaction as a zero-call turn.
+const RESUMED: [(u64, u64, u64, u64); 4] = [(1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 0), (4, 4, 20, 1)];
+
+#[test]
+fn equal_usage_across_two_calls_falls_back() {
+    let home = TempDir::new("grok-tl-equal-usage");
+    // Calls 2 and 3 both report 1500, so their roots form one segment.
+    let roots = [(2, 1000), (3, 1000), (4, 1500), (5, 1500), (6, 1500), (7, 1500), (8, 1800)];
+    let b = common::grok_roots_session(&home, &roots, &[("system_prompt", "System prompt", 600)]);
+    write_usage(&b, &[(1, 1, 1, 1), (2, 2, 2, 1), (3, 3, 3, 1), (4, 4, 4, 1)], Some(4));
+    b.compactions(&[]);
+    assert_eq!(series(&view(&b.finish())), vec![(None, 1000, false), (None, 1500, false), (None, 1800, false)]);
+}
+
+#[test]
+fn a_resumed_session_like_the_capture_is_matched_by_order_and_id() {
+    let home = TempDir::new("grok-tl-resumed");
+    let b = grok_turns_session(&home);
+    write_usage(&b, &RESUMED, Some(4));
+    b.compactions(&[&tid(3)]);
+    let v = view(&b.finish());
+    let want: Vec<_> = st::SERIES.iter().map(|&(t, u, c)| (Some(t), u, c)).collect();
+    assert_eq!(series(&v), want);
+
+    // Grok rewrote turn 4's entry: the last entry for the id wins.
+    let home = TempDir::new("grok-tl-resumed-rewrite");
+    let b = grok_turns_session(&home);
+    let mut spec = RESUMED.to_vec();
+    spec.push((4, 4, 21, 1));
+    write_usage(&b, &spec, Some(4));
+    b.compactions(&[&tid(3)]);
+    let v = view(&b.finish());
+    assert_eq!(series(&v), want);
+    assert_eq!(v.checkpoints[3].ended_at_ms, grok::parse_timestamp_ms(&at(21)));
+
+    // Numbers restarting after the resume: nothing is dropped or
+    // interleaved, but the list is not trusted for matching.
+    let home = TempDir::new("grok-tl-resumed-renumbered");
+    let b = grok_turns_session(&home);
+    write_usage(&b, &[(1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 0), (1, 4, 20, 1)], Some(4));
+    b.compactions(&[&tid(3)]);
+    let path = b.finish();
+    let u = grok::read_usage_turns(path.parent().unwrap()).unwrap();
+    assert_eq!(u.turns.iter().map(|t| t.number).collect::<Vec<_>>(), vec![1, 2, 3, 1]);
+    assert!(!u.complete);
+    assert_eq!(series(&view(&path)), SEGMENTS);
+}
+
+#[test]
+fn a_truncated_usage_json_falls_back() {
+    // Only the newest turns, with the session's turn count.
+    let home = TempDir::new("grok-tl-truncated");
+    let b = grok_turns_session(&home);
+    write_usage(&b, &RESUMED[2..], Some(4));
+    b.compactions(&[&tid(3)]);
+    assert_eq!(series(&view(&b.finish())), SEGMENTS);
+
+    // Without a turn count: the list does not start at turn 1. Turns 2..4
+    // would take the first three segments and leave the last as "running",
+    // each shifted by one call.
+    let home = TempDir::new("grok-tl-truncated-no-count");
+    let roots = [(2, 1000), (3, 1100), (4, 1200), (5, 1300)];
+    let b = common::grok_roots_session(&home, &roots, &[]);
+    write_usage(&b, &[(2, 2, 2, 1), (3, 3, 3, 1), (4, 4, 4, 1)], None);
+    b.compactions(&[]);
+    let v = view(&b.finish());
+    assert_eq!(series(&v), roots.iter().map(|&(_, u)| (None, u, false)).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_compaction_as_the_first_turn_is_matched() {
+    let home = TempDir::new("grok-tl-first-compaction");
+    let roots = [(2, 1800), (3, 1800), (4, 1200), (5, 1200)];
+    let b = common::grok_roots_session(&home, &roots, &[]);
+    write_usage(&b, &[(1, 1, 1, 0), (2, 2, 2, 1)], Some(2));
+    b.compactions(&[&tid(1)]);
+    assert_eq!(series(&view(&b.finish())), vec![(Some(1), 1800, true), (Some(2), 1200, false)]);
+}
+
+#[test]
+fn symlinked_sidecars_are_not_followed() {
+    let home = TempDir::new("grok-tl-symlink");
+    let b = grok_turns_session(&home);
+    let dir = b.path.parent().unwrap().to_path_buf();
+    write_usage(&b, &RESUMED, Some(4));
+    std::fs::rename(dir.join("usage.json"), home.join("usage.real")).unwrap();
+    std::os::unix::fs::symlink(home.join("usage.real"), dir.join("usage.json")).unwrap();
+    b.compactions(&[&tid(3)]);
+    let path = b.finish();
+    assert!(grok::read_usage_turns(&dir).is_none());
+    assert_eq!(series(&view(&path)), SEGMENTS);
+
+    // A symlinked grok-compactions is not read either.
+    std::fs::remove_file(dir.join("usage.json")).unwrap();
+    std::fs::rename(home.join("usage.real"), dir.join("usage.json")).unwrap();
+    std::fs::rename(dir.join("grok-compactions"), home.join("compactions.real")).unwrap();
+    std::os::unix::fs::symlink(home.join("compactions.real"), dir.join("grok-compactions")).unwrap();
+    assert!(grok::read_compactions(&dir).is_none());
+    assert_eq!(series(&view(&path)), SEGMENTS);
+}
+
+/// Categories with long ids, so each cached checkpoint is a few KiB.
+fn fat_categories() -> Vec<(String, String, u64)> {
+    (0..40).map(|i| (format!("category_{i:02}_{}", "x".repeat(60)), String::new(), 10 + i)).collect()
+}
+
+#[test]
+fn a_cache_that_would_pass_the_cap_is_collapsed_and_stays_incremental() {
+    let home = TempDir::new("grok-tl-cache-cap");
+    let cats = fat_categories();
+    let cats: Vec<(&str, &str, u64)> = cats.iter().map(|(a, b, t)| (a.as_str(), b.as_str(), *t)).collect();
+    // 120 one-call turns, three roots each.
+    let calls = 120u64;
+    let roots: Vec<(usize, u64)> =
+        (0..calls).flat_map(|k| (0..3).map(move |r| (3 * k as usize + 2 + r, 1000 + 10 * k))).collect();
+    let b = common::grok_roots_session(&home, &roots, &cats);
+    let spec: Vec<(u64, u64, u64, u64)> = (1..=calls).map(|n| (n, n, n, 1)).collect();
+    write_usage(&b, &spec, Some(calls as usize));
+    b.compactions(&[]);
+    let path = b.finish();
+    let store = GrokStore::open(&path).unwrap();
+    let full = Timeline::scan(&store).unwrap();
+    assert!(serde_json::to_vec(&full).unwrap().len() as u64 > ctxviz::session::MAX_STATE_BYTES);
+
+    let cache = home.join("cache.json");
+    let t = Timeline::load_or_scan_at(&store, &cache).unwrap();
+    assert!(std::fs::metadata(&cache).unwrap().len() <= ctxviz::session::MAX_STATE_BYTES);
+    assert!(!t.trimmed && t.checkpoints.len() < full.checkpoints.len());
+    // The view is the same as from the full scan: one point per turn.
+    assert_eq!(t.clone().view(&store), full.clone().view(&store));
+    assert_eq!(t.clone().view(&store).checkpoints.len(), calls as usize);
+    // The next tick loads the cache instead of rescanning.
+    assert_eq!(Timeline::load(&cache).as_ref(), Some(&t));
+    assert_eq!(Timeline::load_or_scan_at(&store, &cache).unwrap(), t);
+}
+
+#[test]
+fn a_cache_still_too_large_keeps_the_newest_checkpoints() {
+    let home = TempDir::new("grok-tl-cache-trim");
+    let cats = fat_categories();
+    let cats: Vec<(&str, &str, u64)> = cats.iter().map(|(a, b, t)| (a.as_str(), b.as_str(), *t)).collect();
+    // 400 calls with one root each: nothing to collapse.
+    let roots: Vec<(usize, u64)> = (0..400u64).map(|k| (k as usize + 2, 1000 + 10 * k)).collect();
+    let b = common::grok_roots_session(&home, &roots, &cats);
+    let spec: Vec<(u64, u64, u64, u64)> = (1..=400).map(|n| (n, n, n, 1)).collect();
+    write_usage(&b, &spec, Some(400));
+    b.compactions(&[]);
+    let path = b.finish();
+    let store = GrokStore::open(&path).unwrap();
+
+    let cache = home.join("cache.json");
+    let t = Timeline::load_or_scan_at(&store, &cache).unwrap();
+    assert!(std::fs::metadata(&cache).unwrap().len() <= ctxviz::session::MAX_STATE_BYTES);
+    assert!(t.trimmed && t.checkpoints.len() < roots.len());
+    assert_eq!(t.checkpoints.last().unwrap().used_tokens, 1000 + 10 * 399);
+    assert_eq!(t.last_rowid, Timeline::scan(&store).unwrap().last_rowid);
+    // A trimmed series is not matched to turns.
+    let v = t.clone().view(&store);
+    assert!(v.checkpoints.iter().all(|c| c.turn.is_none()));
+    assert_eq!(Timeline::load_or_scan_at(&store, &cache).unwrap(), t);
+}
+
+/// [`run`] without `CTXVIZ_GROK_DIR` or `CTXVIZ_STATE_DIR` unless given.
+fn run_with(root: &Path, envs: &[(&str, &Path)], stdin: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ctxviz"));
+    cmd.args(["statusline", "--layout", "classic", "--theme", "none"]);
+    cmd.env("HOME", root.join("home")).current_dir(root).env("CTXVIZ_NO_GIT", "1");
+    for k in DIR_VARS {
+        cmd.env_remove(k);
+    }
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    cmd.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn grok_payload() -> String {
+    serde_json::json!({
+        "schema_version": 1,
+        "session_id": st::SESSION_ID,
+        "cwd": "/",
+        "model": {"id": "synthetic-grok-1", "display_name": "Synthetic Grok"},
+        "context_window": {"context_window_size": 256_000, "context_tokens": 1200},
+    })
+    .to_string()
+}
+
+#[test]
+fn a_grok_only_home_keeps_state_in_the_grok_home() {
+    let root = TempDir::new("grok-tl-state-dir");
+    let home = root.join("home");
+    let b = grok_turns_session(&home.join(".grok"));
+    b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
+    b.finish();
+    let out = run_with(&root, &[], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("trend"));
+    let state = home.join(".grok/ctxviz");
+    assert!(state.join(format!("{}.json", st::SESSION_ID)).is_file());
+    assert!(state.join("current.json").is_file());
+    assert!(!home.join(".cursor").exists(), "created ~/.cursor");
+
+    // CTXVIZ_STATE_DIR still wins.
+    std::fs::remove_dir_all(&state).unwrap();
+    let explicit = root.join("state");
+    let out = run_with(&root, &[("CTXVIZ_STATE_DIR", &explicit)], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(explicit.join(format!("{}.json", st::SESSION_ID)).is_file());
+    assert!(!state.exists() && !home.join(".cursor").exists());
+}
+
+#[test]
+fn a_read_only_state_dir_skips_the_trend() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new("grok-tl-read-only");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let b = grok_turns_session(&root.join("grok"));
+    b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
+    b.finish();
+    let state = root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o500)).unwrap();
+    if ctxviz::session::dir_writable(&state) {
+        // Running as root: permissions do not apply.
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let grok = root.join("grok");
+    let out = run_with(&root, &[("CTXVIZ_GROK_DIR", &grok), ("CTXVIZ_STATE_DIR", &state)], &grok_payload());
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("trend") && !text.trim().is_empty(), "{text}");
+    assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
 }

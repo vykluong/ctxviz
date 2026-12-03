@@ -310,7 +310,7 @@ pub mod synthetic_grok_turns {
     pub const SESSION_ID: &str = "00000000-beef-4000-8000-0000000071e5";
     pub const COMPACTION_ID: &str = "00000000-c0c0-4000-8000-000000000003";
     /// Four turns: one call, two calls, a compaction, one call. Given out of
-    /// order on purpose; turn numbers decide the order.
+    /// order on purpose; end times decide the order.
     pub const TURNS: [GrokTurn; 4] = [
         GrokTurn {
             number: 2,
@@ -365,6 +365,46 @@ pub fn grok_turns_session(grok_dir: &Path) -> GrokSessionBuilder {
     }
     b.manifest(SESSION_ID, &latest);
     b
+}
+
+/// A Grok session under `grok_dir` with one root per `(message count, used
+/// tokens)` in `roots`, each with `categories`, and no sidecars. Root ids
+/// come from the index, so up to 65536 roots are distinct.
+pub fn grok_roots_session(
+    grok_dir: &Path,
+    roots: &[(usize, u64)],
+    categories: &[(&str, &str, u64)],
+) -> GrokSessionBuilder {
+    use synthetic_grok_turns::*;
+    let b = GrokSessionBuilder::create(grok_dir, SESSION_ID);
+    let mut latest = String::new();
+    for (i, (msgs, used)) in roots.iter().enumerate() {
+        let ids: Vec<[u8; 32]> = (0..*msgs).map(|m| synthetic::message_id((m % 250) as u8 + 1)).collect();
+        let details = Details { used: *used, max: MAX_TOKENS, categories };
+        let mut id = [0xd0; 32];
+        id[30..].copy_from_slice(&(i as u16).to_be_bytes());
+        latest = hex(&id);
+        b.blob(&latest, &root_blob(&ids, 0, Some(&details), synthetic::CREATED_AT));
+    }
+    b.manifest(SESSION_ID, &latest);
+    b
+}
+
+/// A `usage.json` value from `(turn number, turn id, endedAt, model calls)`
+/// entries, in the given order, with `session.turnCount` when given.
+pub fn grok_usage_entries(entries: &[(u64, String, String, u64)], turn_count: Option<usize>) -> Value {
+    let turns: Vec<Value> = entries
+        .iter()
+        .map(|(n, id, ended, calls)| {
+            json!({"turnNumber": n, "turnId": id, "endedAt": ended, "inputTokens": 100 * calls,
+                   "outputTokens": 10 * calls, "modelCalls": calls, "turnCount": 1})
+        })
+        .collect();
+    let mut v = json!({"sessionId": synthetic_grok_turns::SESSION_ID, "turns": turns});
+    if let Some(c) = turn_count {
+        v["session"] = json!({"turnCount": c});
+    }
+    v
 }
 
 /// Write `v` as the `meta.json` beside the Grok session database `db`.

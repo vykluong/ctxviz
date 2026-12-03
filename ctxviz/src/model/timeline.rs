@@ -12,6 +12,21 @@
 //! checkpoint per turn using the `usage.json` and `grok-compactions`
 //! sidecars (see [`grok_view`]); views are never used as a cache.
 //!
+//! Matching turns to roots: roots carry no turn id and no time of their own
+//! (field 26 is the session's creation time), so turns and model-call
+//! segments can only be matched by count. A captured session that was
+//! compacted and resumed showed what `usage.json` holds: entries in file
+//! order, one per turn, numbered on from before the resume (1, 2, 3, then 4),
+//! each with a stable `turnId` and an `endedAt` that only grows; a
+//! compaction is an entry with zero calls whose id is in `grok-compactions`.
+//! Turns are ordered by end time (file order otherwise), never by number,
+//! and a match is accepted only when it is exact (see [`align_turns`]).
+//! Anything else shows the collapsed root series, which is honest if coarse.
+//!
+//! The raw Grok cache is kept under [`session::MAX_STATE_BYTES`] (see
+//! [`Timeline::bound_grok_cache`]), so a long session still extends it on
+//! each tick instead of rescanning.
+//!
 //! The cache lives at `<state dir>/<agentId>.json`, where the state dir is
 //! `$CTXVIZ_STATE_DIR` or `<cursor dir>/ctxviz` (see [`session::state_dir`]),
 //! with the cursor dir resolved by [`crate::store::try_cursor_dir`].
@@ -76,7 +91,21 @@ pub struct Timeline {
     /// timeline is never accepted as a cache.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub derived: bool,
+    /// The oldest checkpoints were dropped to keep the cache under the size
+    /// cap (Grok only), so the series no longer starts at the first turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trimmed: bool,
 }
+
+/// A Grok cache larger than this is compacted before it is saved: the
+/// threshold leaves room below [`session::MAX_STATE_BYTES`] for a tick.
+const GROK_CACHE_SOFT_BYTES: usize = (session::MAX_STATE_BYTES as usize) * 3 / 4;
+/// When compacting is not enough, the oldest checkpoints are dropped until
+/// the cache is at most this large, so trimming is rare.
+const GROK_CACHE_TRIM_BYTES: usize = (session::MAX_STATE_BYTES as usize) / 2;
+/// The newest raw checkpoints are never collapsed or dropped: a late twin of
+/// a recent root still finds it, and the latest root stays in the cache.
+const GROK_CACHE_TAIL: usize = 8;
 
 /// State dir for caches; the same dir as [`session::state_dir`].
 pub fn state_dir() -> PathBuf {
@@ -139,20 +168,82 @@ impl Timeline {
     /// [`load_or_scan`](Self::load_or_scan) with an explicit cache file.
     /// Saving is best effort: a read-only state dir never fails the load.
     pub fn load_or_scan_at<'a>(store: impl Into<SessionRef<'a>>, path: &Path) -> Result<Timeline> {
-        let store = store.into();
+        Ok(Timeline::load_or_scan_inner(store.into(), path, false)?.unwrap_or_default())
+    }
+
+    /// [`load_or_scan`](Self::load_or_scan) for the status line, which runs
+    /// on every tick: `None` instead of a full scan when there is no usable
+    /// cache and the state dir cannot be written (a scan that can never be
+    /// saved would repeat on every tick). An empty `agent_id` gives `None`.
+    pub fn load_or_scan_cached<'a>(store: impl Into<SessionRef<'a>>, agent_id: &str) -> Result<Option<Timeline>> {
+        if agent_id.is_empty() {
+            return Ok(None);
+        }
+        Timeline::load_or_scan_inner(store.into(), &cache_path(agent_id), true)
+    }
+
+    fn load_or_scan_inner(store: SessionRef<'_>, path: &Path, need_saveable: bool) -> Result<Option<Timeline>> {
         let cached = Timeline::load(path);
         let (mut t, from_cache) = match &cached {
             Some(c) if c.is_valid_for(store)? => (c.clone(), true),
             _ => (Timeline::new(store), false),
         };
+        if need_saveable && !from_cache && !path.parent().is_some_and(session::dir_writable) {
+            return Ok(None);
+        }
         t.extend(store)?;
         if from_cache && !t.has_latest_root(store)? {
             t = Timeline::scan(store)?;
         }
+        if matches!(store, SessionRef::Grok(_)) {
+            t.bound_grok_cache()?;
+        }
         if cached.as_ref() != Some(&t) {
             let _ = t.save(path);
         }
-        Ok(t)
+        Ok(Some(t))
+    }
+
+    /// Keep a raw Grok timeline small enough to be saved and read back
+    /// (at most [`GROK_CACHE_SOFT_BYTES`] as JSON). First, roots that
+    /// [`grok_segments`] would merge anyway are dropped: within a run of
+    /// roots with the same usage and no message-count drop only the last is
+    /// kept, plus the first when it is a drop (it carries the compaction).
+    /// That leaves the Grok view unchanged. If that is not enough, the oldest
+    /// checkpoints are dropped down to [`GROK_CACHE_TRIM_BYTES`] and
+    /// [`Timeline::trimmed`] is set, so the view no longer matches turns.
+    /// The last [`GROK_CACHE_TAIL`] checkpoints are always kept as they are.
+    pub fn bound_grok_cache(&mut self) -> Result<()> {
+        if serde_json::to_vec(self)?.len() <= GROK_CACHE_SOFT_BYTES {
+            return Ok(());
+        }
+        let cps = std::mem::take(&mut self.checkpoints);
+        let tail_from = cps.len().saturating_sub(GROK_CACHE_TAIL);
+        let mut keep = vec![true; cps.len()];
+        for i in 0..tail_from {
+            let next_merges = cps
+                .get(i + 1)
+                .is_some_and(|n| n.used_tokens == cps[i].used_tokens && n.message_count >= cps[i].message_count);
+            let is_drop = i > 0 && cps[i].message_count < cps[i - 1].message_count;
+            keep[i] = !next_merges || is_drop;
+        }
+        self.checkpoints = cps.into_iter().zip(keep).filter_map(|(c, k)| k.then_some(c)).collect();
+        let mut len = serde_json::to_vec(self)?.len();
+        while len > GROK_CACHE_SOFT_BYTES {
+            let n = self.checkpoints.len();
+            let droppable = n.saturating_sub(GROK_CACHE_TAIL);
+            if droppable == 0 {
+                break;
+            }
+            // Drop in proportion to the excess over the trim target.
+            let per = len / n.max(1);
+            let excess = len.saturating_sub(GROK_CACHE_TRIM_BYTES);
+            let drop = excess.div_ceil(per.max(1)).clamp(1, droppable);
+            self.checkpoints.drain(..drop);
+            self.trimmed = true;
+            len = serde_json::to_vec(self)?.len();
+        }
+        Ok(())
     }
 
     /// Read a cache file; `None` when missing, unparsable, or larger than
@@ -292,7 +383,7 @@ impl Timeline {
                 let dir = s.path.parent();
                 let turns = dir.and_then(grok::read_usage_turns);
                 let compactions = dir.and_then(grok::read_compactions).unwrap_or_default();
-                grok_view(self, turns.as_deref(), &compactions)
+                grok_view(self, turns.as_ref(), &compactions)
             }
             SessionRef::Cursor(_) => self,
         }
@@ -318,13 +409,18 @@ fn grok_segments(raw: &[Checkpoint]) -> Vec<Checkpoint> {
     segs
 }
 
-/// Match `turns` to `segs`: a compaction turn (id in `compactions`) takes
-/// one compaction segment, another turn takes one segment per model call
-/// and none of them may be a compaction; turns without calls that are not
-/// compactions are skipped. Segments past the last turn (a turn still
-/// running) are kept as they are. `None` when the two do not line up.
+/// Match `turns` (oldest first) to `segs` one to one: a compaction turn (id
+/// in `compactions`) takes one compaction segment; another turn takes one
+/// segment per model call, none of them a compaction; a turn without calls
+/// that is not a compaction takes none. The first segment can never be
+/// flagged (there is no earlier root to drop from), so a compaction turn
+/// there is taken on the turn's word. The match is accepted only when every
+/// segment is used, except at most one trailing segment (a turn still
+/// running, not yet in `usage.json`), which is kept as it is. `None`
+/// otherwise: equal usage across two calls (merged segments), a truncated
+/// `usage.json`, or anything else that would shift turns against roots.
 fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<String>) -> Option<Vec<Checkpoint>> {
-    let mut out = Vec::with_capacity(turns.len());
+    let mut out = Vec::with_capacity(turns.len() + 1);
     let mut i = 0usize;
     for t in turns {
         let is_compaction = t.id.as_ref().is_some_and(|id| compactions.contains(id));
@@ -333,7 +429,8 @@ fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<S
             continue;
         }
         let run = segs.get(i..i.checked_add(take)?)?;
-        if run.iter().any(|s| s.compaction != is_compaction) {
+        let agrees = |(k, s): (usize, &Checkpoint)| s.compaction == is_compaction || (i + k == 0 && is_compaction);
+        if !run.iter().enumerate().all(agrees) {
             return None;
         }
         let last = run.last()?;
@@ -345,7 +442,11 @@ fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<S
         });
         i += take;
     }
-    out.extend_from_slice(&segs[i..]);
+    match &segs[i..] {
+        [] => {}
+        [running] => out.push(running.clone()),
+        _ => return None,
+    }
     Some(out)
 }
 
@@ -375,17 +476,19 @@ fn turns_only(turns: &[UsageTurn], compactions: &HashSet<String>) -> Vec<Checkpo
 }
 
 /// The Grok view of a raw timeline. Roots give the sizes and categories
-/// when they line up with `usage.json`; then each checkpoint is a turn, in
-/// turn order, with its end time, and compaction turns are flagged. When
-/// they do not line up (or `usage.json` is missing or malformed), the
-/// collapsed root series is shown with compactions from message-count drops.
-/// With no root usage at all, `usage.json` alone is used.
-pub fn grok_view(raw: Timeline, turns: Option<&[UsageTurn]>, compactions: &HashSet<String>) -> Timeline {
+/// when they line up exactly with `usage.json` (see [`align_turns`]); then
+/// each checkpoint is a turn, oldest first, with its end time, and
+/// compaction turns are flagged. When they do not line up, when
+/// `usage.json` is missing, malformed, or not [`grok::UsageTurns::complete`],
+/// or when the cache was [`Timeline::trimmed`], the collapsed root series is
+/// shown with compactions from message-count drops. With no root usage at
+/// all, `usage.json` alone is used.
+pub fn grok_view(raw: Timeline, turns: Option<&grok::UsageTurns>, compactions: &HashSet<String>) -> Timeline {
     let segs = grok_segments(&raw.checkpoints);
     let checkpoints = match turns {
-        Some(turns) if segs.is_empty() => turns_only(turns, compactions),
-        Some(turns) => align_turns(&segs, turns, compactions).unwrap_or(segs),
-        None => segs,
+        Some(u) if segs.is_empty() => turns_only(&u.turns, compactions),
+        Some(u) if u.complete && !raw.trimmed => align_turns(&segs, &u.turns, compactions).unwrap_or(segs),
+        _ => segs,
     };
     let derived = checkpoints != raw.checkpoints;
     Timeline { checkpoints, derived, ..raw }

@@ -110,6 +110,24 @@ pub fn read_capped(path: &Path) -> Option<Vec<u8>> {
     (buf.len() as u64 <= MAX_STATE_BYTES).then_some(buf)
 }
 
+/// Whether a file can be created in `dir` (created first, mode 0o700, like
+/// [`write_atomic_with`] does): a probe file is created and removed. False
+/// under [`crate::store::NO_HOME`].
+pub fn dir_writable(dir: &Path) -> bool {
+    if dir.starts_with(crate::store::NO_HOME)
+        || std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).is_err()
+    {
+        return false;
+    }
+    let nanos = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let probe = dir.join(format!(".probe.tmp.{}.{nanos}", std::process::id()));
+    let ok = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&probe).is_ok();
+    if ok {
+        let _ = std::fs::remove_file(&probe);
+    }
+    ok
+}
+
 pub fn current_path() -> PathBuf {
     state_dir().join("current.json")
 }
