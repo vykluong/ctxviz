@@ -83,9 +83,10 @@ struct Candidate {
 ///   a parent or child, as in the Cursor CLI's own layout. When nothing
 ///   matches, the error names the workspace and suggests `--latest`.
 ///
-/// `source` limits every case to that source. Ranking: Grok's own
-/// `updatedAtMs` when `meta.json` has it, else the database mtime (see
-/// [`store::rank_time`]); a tie, or no time at all, goes to Grok.
+/// `source` limits every case to that source. Ranking: for Grok the latest
+/// of `updatedAtMs` and the file times (see [`grok_rank_time`]), for Cursor
+/// the file times (see [`store::rank_time`]); a tie, or no time at all, goes
+/// to Grok.
 ///
 /// Cursor lookup errors (no `HOME`, a bad `CURSOR_CONFIG_DIR`) are returned
 /// when Cursor was asked for or no Grok home exists; otherwise they are
@@ -285,13 +286,17 @@ fn grok_candidates(grok_dir: &Path, ws: Option<&Workspace>) -> (Vec<Candidate>, 
     (out, total)
 }
 
-/// When a Grok session was last written: `updatedAtMs` from its `meta.json`
-/// (written by Grok, untouched by ctxviz), else [`store::rank_time`].
+/// When a Grok session was last written: the latest of `updatedAtMs` from its
+/// `meta.json` and [`store::rank_time`] (the database mtime, and the `-wal`
+/// mtime only when the `-wal` is non-empty; never `-shm`). Grok may not bump
+/// `updatedAtMs` on every write, so the file times count too. ctxviz's own
+/// read-only open can create an empty `-wal` and leaves the database mtime
+/// alone, so reading a session does not move it up. The `-wal` is looked up
+/// beside the canonical path, where SQLite keeps it for a symlink.
 fn grok_rank_time(db: &Path, meta: Option<&grok::SessionMeta>) -> Option<SystemTime> {
-    match meta.and_then(|m| m.updated_at_ms) {
-        Some(ms) => Some(UNIX_EPOCH + Duration::from_millis(ms)),
-        None => store::rank_time(db),
-    }
+    let meta_time = meta.and_then(|m| m.updated_at_ms).map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+    let real = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    meta_time.max(store::rank_time(&real))
 }
 
 /// The most recently written Grok session under `grok_dir`, of any workspace.

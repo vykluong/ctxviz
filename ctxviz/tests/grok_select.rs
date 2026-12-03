@@ -155,14 +155,23 @@ fn default_picks_the_newest_session_of_the_workspace() {
     age(&g, 100);
     age(&c, 100);
     assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(GROK));
-    // Grok's own updatedAtMs wins over the database mtime.
+    // Grok ranks by the latest of updatedAtMs and the file times: a fresh
+    // updatedAtMs lifts an old database ...
     age(&g, 3600);
     age(&c, 10);
     write_grok_meta(&g, &grok_meta(GROK, &h.home, Some(now_ms())));
     assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(GROK));
+    // ... and a fresh database lifts a stale updatedAtMs.
     write_grok_meta(&g, &grok_meta(GROK, &h.home, Some(now_ms() - 3_600_000)));
     age(&g, 1);
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(GROK));
+    // Both stale: Cursor.
+    age(&g, 3600);
     assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
+    // A future updatedAtMs is ignored, not trusted: the file times decide.
+    write_grok_meta(&g, &grok_meta(GROK, &h.home, Some(now_ms() + 3_600_000)));
+    assert_eq!(h.snapshot(&[], &[]).as_deref(), Ok(CURSOR));
+    write_grok_meta(&g, &grok_meta(GROK, &h.home, None));
     let err = h.snapshot(&[], &[("CTXVIZ_SOURCE", "claude")]).unwrap_err();
     assert!(err.contains("is not cursor or grok"), "{err}");
 }
