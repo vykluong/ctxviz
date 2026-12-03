@@ -447,9 +447,10 @@ fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<S
             return None;
         }
         // Each call's root holds that call's input plus output, so the
-        // turn's totals must equal the sum over its segments exactly.
+        // turn's totals must equal the sum over its segments exactly; an
+        // overflow on either side never matches.
         let sizes = run.iter().try_fold(0u64, |n, s| n.checked_add(s.used_tokens));
-        if !is_compaction && sizes != t.input_tokens.checked_add(t.output_tokens) {
+        if !is_compaction && (sizes.is_none() || sizes != t.input_tokens.checked_add(t.output_tokens)) {
             return None;
         }
         let last = run.last()?;
@@ -511,4 +512,31 @@ pub fn grok_view(raw: Timeline, turns: Option<&grok::UsageTurns>, compactions: &
     };
     let derived = checkpoints != raw.checkpoints;
     Timeline { checkpoints, derived, ..raw }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(used_tokens: u64) -> Checkpoint {
+        Checkpoint { used_tokens, ..Checkpoint::default() }
+    }
+
+    fn turn(number: u64, input_tokens: u64, output_tokens: u64, model_calls: u64) -> UsageTurn {
+        UsageTurn { number, input_tokens, output_tokens, model_calls, ..UsageTurn::default() }
+    }
+
+    #[test]
+    fn token_sums_that_overflow_never_align() {
+        let none = HashSet::new();
+        // Both sums overflow: `None == None` must not count as a match.
+        let segs = [seg(u64::MAX), seg(1)];
+        assert_eq!(align_turns(&segs, &[turn(1, u64::MAX, 1, 2)], &none), None);
+        // Only one side overflows.
+        assert_eq!(align_turns(&segs, &[turn(1, 5, 1, 2)], &none), None);
+        assert_eq!(align_turns(&[seg(5), seg(1)], &[turn(1, u64::MAX, 1, 2)], &none), None);
+        // Control: sums that fit and agree are matched.
+        let got = align_turns(&[seg(5), seg(1)], &[turn(1, 4, 2, 2)], &none).unwrap();
+        assert_eq!(got.iter().map(|c| (c.turn, c.used_tokens)).collect::<Vec<_>>(), vec![(Some(1), 1)]);
+    }
 }
