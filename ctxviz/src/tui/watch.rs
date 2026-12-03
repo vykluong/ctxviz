@@ -4,7 +4,8 @@
 
 use crate::model::snapshot::{Snapshot, SnapshotOptions};
 use crate::session::CurrentSession;
-use crate::store::{self, Store, WriteStamp};
+use crate::source::SessionStore;
+use crate::store::{self, WriteStamp};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -78,8 +79,8 @@ impl Watched {
     }
 
     fn check(&mut self, path: &Path) -> anyhow::Result<Option<Snapshot>> {
-        let st = Store::open(path)?;
-        let root = st.latest_root_id()?;
+        let st = SessionStore::open(path)?;
+        let root = st.session().latest_root_id()?;
         if self.root.as_ref() == Some(&root) {
             return Ok(None);
         }

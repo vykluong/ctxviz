@@ -46,6 +46,12 @@ pub enum SessionStore {
 }
 
 impl SessionStore {
+    /// Open the session store at `path`. The single open point for commands
+    /// and the TUI; every store is a Cursor `store.db` today.
+    pub fn open(path: impl AsRef<Path>) -> Result<SessionStore> {
+        SessionStore::open_cursor(path)
+    }
+
     /// Open a Cursor `store.db` (see [`Store::open`]).
     pub fn open_cursor(path: impl AsRef<Path>) -> Result<SessionStore> {
         Ok(SessionStore::Cursor(Store::open(path)?))

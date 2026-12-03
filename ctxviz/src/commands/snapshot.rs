@@ -4,7 +4,7 @@ use super::{StoreArgs, ThemeArgs};
 use crate::model::snapshot::{Snapshot, SnapshotOptions};
 use crate::render;
 use crate::render::statusline::{to_ansi, Span};
-use crate::store::Store;
+use crate::source::SessionStore;
 use crate::text::sanitize_single_line;
 use crate::theme::{self, Mode, Role, Theme};
 use std::io::IsTerminal;
@@ -25,7 +25,7 @@ pub struct Args {
 
 pub fn run(args: Args) -> anyhow::Result<i32> {
     args.theme.init();
-    let store = Store::open(args.store.resolve()?)?;
+    let store = SessionStore::open(args.store.resolve()?)?;
     let opts = SnapshotOptions { tree: args.json || args.depth > 0, timeline: args.json };
     let Some(snap) = Snapshot::load(&store, opts)? else {
         eprintln!("chat has no checkpoint yet");

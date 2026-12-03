@@ -7,7 +7,8 @@ use super::StoreArgs;
 use crate::build_info;
 use crate::model::breakdown;
 use crate::session::{self, CurrentSession, CTXVIZ_STATE_DIR_ENV};
-use crate::store::{self, CursorDirSource, Store};
+use crate::source::SessionStore;
+use crate::store::{self, CursorDirSource};
 use crate::text::sanitize_single_line;
 use crate::{pb, schema};
 use std::ffi::OsString;
@@ -385,7 +386,8 @@ pub fn report(path: &Path, args: &Args, out: &mut dyn Write) -> anyhow::Result<i
     writeln!(out, "store: {}", show(&path.display().to_string()))?;
     let stamp = crate::store::last_write(path);
     writeln!(out, "wal size: {:?}", stamp.wal_size)?;
-    let store = Store::open(path)?;
+    // Cursor-specific diagnostics: they read the raw store (meta, blobs table).
+    let SessionStore::Cursor(store) = SessionStore::open(path)?;
     let meta = store.meta()?;
     let mut keys: Vec<_> = meta.raw.keys().map(|k| show(k).into_owned()).collect();
     keys.sort();

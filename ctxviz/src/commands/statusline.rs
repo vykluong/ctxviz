@@ -16,11 +16,14 @@
 //! - a panic anywhere in the store path still yields the payload-only row.
 
 use crate::kitty::{self, Band};
-use crate::model::breakdown::{self, TokenDetails};
+use crate::model::breakdown::TokenDetails;
 use crate::model::timeline::{self, Timeline};
 use crate::render::statusline::{self as sl, BarStyle, Layout, RenderOpts, Rows, StatusPayload, Trend, Usage};
 use crate::session::CurrentSession;
-use crate::store::{self, Store};
+use crate::source::{DetailsLookup, SessionRef, SessionStore};
+use crate::store;
+#[cfg(test)]
+use crate::store::Store;
 use crate::text;
 use anyhow::{Context, Result};
 use std::io::{Read, Write};
@@ -103,22 +106,18 @@ pub fn resolve_store(p: &StatusPayload) -> Option<(PathBuf, PathBuf)> {
 
 /// Fast path: meta → latestRootBlobId → root blob → field 5. No tree, no timeline.
 pub fn lookup(path: &Path) -> Result<Lookup> {
-    lookup_in(&Store::open(path)?)
+    lookup_in(&SessionStore::open(path)?)
 }
 
 /// [`lookup`] on an open store.
-pub fn lookup_in(store: &Store) -> Result<Lookup> {
-    let Some(root_id) = store.latest_root_id().context("reading meta")? else {
-        return Ok(Lookup::Missing);
-    };
-    // The meta update and the root insert can be separate transactions:
-    // treat a dangling root id as transient and keep the previous row.
-    let blob = store.blob(&root_id)?.with_context(|| format!("root blob {root_id} not visible yet"))?;
-    match breakdown::token_details_only(&blob) {
-        Ok(Some(td)) => Ok(Lookup::Details(td)),
-        Ok(None) => Ok(Lookup::Missing),
-        Err(e) => Ok(Lookup::Undecodable(e.context("decoding root token details"))),
-    }
+/// A dangling root id (meta and root written in separate transactions) is an
+/// error, so the caller keeps the previous row.
+pub fn lookup_in<'a>(store: impl Into<SessionRef<'a>>) -> Result<Lookup> {
+    Ok(match store.into().token_details()? {
+        DetailsLookup::Found(td) => Lookup::Details(td),
+        DetailsLookup::Missing => Lookup::Missing,
+        DetailsLookup::Undecodable(e) => Lookup::Undecodable(e),
+    })
 }
 
 pub fn run(args: Args) -> Result<i32> {
@@ -134,7 +133,7 @@ pub fn run(args: Args) -> Result<i32> {
     let looked_up = match &store_path {
         None => Ok(Lookup::Missing),
         Some(path) => catch_unwind(AssertUnwindSafe(|| {
-            let s = Store::open(path)?;
+            let s = SessionStore::open(path)?;
             let r = lookup_in(&s);
             store = Some(s);
             r
@@ -202,7 +201,7 @@ pub struct BandChange {
 /// Load the timeline (extending the rowid cache), collect the row 2 trend
 /// data (the last checkpoints' used tokens and compaction flags, and the last
 /// delta) and detect a band crossing against `last_notified_band`.
-fn timeline_extras(store: &Store, store_path: &Path, usage: &Usage) -> Result<(Trend, Option<BandChange>)> {
+fn timeline_extras(store: &SessionStore, store_path: &Path, usage: &Usage) -> Result<(Trend, Option<BandChange>)> {
     // The store's directory name is the agent id, also on the glob fallback.
     let agent_id = store_path
         .parent()
