@@ -565,6 +565,15 @@ fn a_grok_only_home_keeps_state_in_the_grok_home() {
     assert!(state.join("current.json").is_file());
     assert!(!home.join(".cursor").exists(), "created ~/.cursor");
 
+    // XDG_CONFIG_HOME alone is not a Cursor setting: its missing cursor dir
+    // is not used or created.
+    std::fs::remove_dir_all(&state).unwrap();
+    let xdg = root.join("xdg");
+    let out = run_with(&root, &[("XDG_CONFIG_HOME", &xdg)], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(state.join(format!("{}.json", st::SESSION_ID)).is_file());
+    assert!(!xdg.exists(), "created the XDG cursor dir");
+
     // CTXVIZ_STATE_DIR still wins.
     std::fs::remove_dir_all(&state).unwrap();
     let explicit = root.join("state");

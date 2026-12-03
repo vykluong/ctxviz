@@ -352,11 +352,11 @@ A value that is only whitespace counts as unset. A relative path is an error nam
 The state dir (see [Files ctxviz writes](#files-ctxviz-writes)) is:
 
 1. `$CTXVIZ_STATE_DIR`, when set and non-empty;
-2. else `ctxviz/` in the Cursor config dir, when that dir exists or was chosen by a variable (see [Where ctxviz looks for Cursor chats](#where-ctxviz-looks-for-cursor-chats));
+2. else `ctxviz/` in the Cursor config dir, when that dir exists or was chosen by `CTXVIZ_CURSOR_DIR` or `CURSOR_CONFIG_DIR` (see [Where ctxviz looks for Cursor chats](#where-ctxviz-looks-for-cursor-chats));
 3. else `<grok home>/ctxviz`, when the Grok home exists;
 4. else `~/.cursor/ctxviz`.
 
-Step 2 counts a Cursor dir chosen by `CTXVIZ_CURSOR_DIR`, `CURSOR_CONFIG_DIR`, or `XDG_CONFIG_HOME` even when that dir does not exist. So on a machine without `~/.cursor` and with none of those variables set, state goes to `<grok home>/ctxviz`; on a machine that has `~/.cursor`, it stays in `~/.cursor/ctxviz`. With `XDG_CONFIG_HOME` set (common on Linux) or `CURSOR_CONFIG_DIR` set, state goes to `$XDG_CONFIG_HOME/cursor/ctxviz` or `$CURSOR_CONFIG_DIR/ctxviz`, which ctxviz creates even when no Cursor CLI is installed. Set `CTXVIZ_STATE_DIR` to put it elsewhere; `ctxviz doctor` prints the state dir it uses.
+Step 2 counts a Cursor dir chosen by `CTXVIZ_CURSOR_DIR` or `CURSOR_CONFIG_DIR` even when that dir does not exist, so with `CURSOR_CONFIG_DIR` set, state goes to `$CURSOR_CONFIG_DIR/ctxviz`, which ctxviz creates even when no Cursor CLI is installed. `XDG_CONFIG_HOME` (common on Linux) is not a Cursor setting: `$XDG_CONFIG_HOME/cursor/ctxviz` is used only when `$XDG_CONFIG_HOME/cursor` exists. So on a machine without a Cursor dir and without those two variables, state goes to `<grok home>/ctxviz`; on a machine whose Cursor config dir exists (`~/.cursor`, or `$XDG_CONFIG_HOME/cursor` when that variable is set), it stays in `<cursor dir>/ctxviz`. Set `CTXVIZ_STATE_DIR` to put it elsewhere; `ctxviz doctor` prints the state dir it uses.
 
 ## What differs for Grok
 
@@ -390,7 +390,7 @@ Outside the state dir, the only files that appear because of ctxviz are SQLite's
 - **`CTXVIZ_STATE_DIR`**: when set and non-empty, moves the whole state dir, so every file above goes there instead.
 - **`CTXVIZ_NO_GIT`**: any value other than empty, `0`, or `false` (any case) acts like `--no-git` on the status line.
 - **`CTXVIZ_THEME`**: the default theme (see [Themes](#themes)).
-- **`CTXVIZ_CURSOR_DIR`**, **`CURSOR_CONFIG_DIR`**, **`XDG_CONFIG_HOME`**: the Cursor CLI config dir (see [Cursor CLI (deprecated)](#cursor-cli-deprecated)). They move the Cursor chats ctxviz reads and, when set, the default state dir.
+- **`CTXVIZ_CURSOR_DIR`**, **`CURSOR_CONFIG_DIR`**, **`XDG_CONFIG_HOME`**: the Cursor CLI config dir (see [Cursor CLI (deprecated)](#cursor-cli-deprecated)). They move the Cursor chats ctxviz reads and the default state dir (`XDG_CONFIG_HOME` only when `$XDG_CONFIG_HOME/cursor` exists).
 
 ## Privacy and security
 

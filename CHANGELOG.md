@@ -28,7 +28,7 @@ Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is depreca
 - `--latest` considers both sources.
 - An unpinned TUI whose `current.json` session is gone falls back to the newest session of the same workspace, never one of another project.
 - An unpinned TUI honors `--source` (and `CTXVIZ_SOURCE`): it follows only sessions of that source, and a `current.json` session of the other source is replaced by the newest session of the given source in the recorded workspace. An invalid `CTXVIZ_SOURCE` is now an error for `tui`, as for the other selecting commands, instead of being ignored.
-- The state dir defaults to `<grok home>/ctxviz` when there is no `~/.cursor` dir and no Cursor dir variable is set. Existing Cursor setups keep `<cursor dir>/ctxviz`.
+- The state dir defaults to `<grok home>/ctxviz` when the Cursor config dir does not exist and neither `CTXVIZ_CURSOR_DIR` nor `CURSOR_CONFIG_DIR` is set (`XDG_CONFIG_HOME` alone does not count). Existing Cursor setups keep `<cursor dir>/ctxviz`.
 - The READMEs lead with Grok Build. Cursor CLI setup moved to a "Cursor CLI (deprecated)" section.
 
 ### Deprecated

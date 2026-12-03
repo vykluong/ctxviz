@@ -56,7 +56,8 @@ pub const CTXVIZ_STATE_DIR_ENV: &str = "CTXVIZ_STATE_DIR";
 /// The one state dir: `$CTXVIZ_STATE_DIR` if set and non-empty, else
 /// `ctxviz` in the Cursor CLI config dir ([`crate::store::try_cursor_dir`],
 /// `~/.cursor/ctxviz` by default), except that a Grok-only machine (no
-/// `~/.cursor` on disk, a Grok home that is) uses `<grok home>/ctxviz`. See
+/// Cursor dir on disk and no Cursor variable set, a Grok home that is) uses
+/// `<grok home>/ctxviz`. See
 /// [`resolve_state_dir`]. Errors when neither is usable.
 pub fn try_state_dir() -> Result<PathBuf> {
     resolve_state_dir(
@@ -70,11 +71,14 @@ pub fn try_state_dir() -> Result<PathBuf> {
 /// [`try_state_dir`] over explicit inputs, for tests.
 ///
 /// 1. `state_env`, when set and non-empty.
-/// 2. `<cursor dir>/ctxviz` when the Cursor dir exists on disk, or when it was
-///    chosen explicitly (`$CTXVIZ_CURSOR_DIR`, `$CURSOR_CONFIG_DIR`,
-///    `$XDG_CONFIG_HOME`): an explicit Cursor setting is honored as before.
-/// 3. `<grok home>/ctxviz` when the Cursor dir is the `~/.cursor` default, it
-///    does not exist, and the Grok home (`grok`, resolved lazily) exists.
+/// 2. `<cursor dir>/ctxviz` when the Cursor dir exists on disk, or when a
+///    Cursor variable chose it (`$CTXVIZ_CURSOR_DIR`, `$CURSOR_CONFIG_DIR`):
+///    an explicit Cursor setting is honored as before. `$XDG_CONFIG_HOME` is
+///    generic, not a Cursor setting, so `$XDG_CONFIG_HOME/cursor` counts only
+///    when it exists.
+/// 3. `<grok home>/ctxviz` when the Cursor dir is the `~/.cursor` default or
+///    `$XDG_CONFIG_HOME/cursor`, it does not exist, and the Grok home
+///    (`grok`, resolved lazily) exists.
 /// 4. Otherwise `<cursor dir>/ctxviz` as before, and a Cursor dir that does
 ///    not resolve stays an error.
 pub fn resolve_state_dir(
@@ -87,7 +91,8 @@ pub fn resolve_state_dir(
         return Ok(PathBuf::from(d));
     }
     let (cursor, source) = cursor?;
-    if source == crate::store::CursorDirSource::Home && !is_dir(&cursor) {
+    let implicit = matches!(source, crate::store::CursorDirSource::Home | crate::store::CursorDirSource::XdgConfigHome);
+    if implicit && !is_dir(&cursor) {
         if let Some(g) = grok().filter(|g| is_dir(g)) {
             return Ok(g.join("ctxviz"));
         }
@@ -532,11 +537,33 @@ mod tests {
         let root = state_matrix_root("session-state-edges", false, true);
         let grok = root.join("home/.grok");
         // An explicit Cursor dir is honored even when missing.
-        for source in [CursorDirSource::CtxvizEnv, CursorDirSource::ConfigDirEnv, CursorDirSource::XdgConfigHome] {
+        for source in [CursorDirSource::CtxvizEnv, CursorDirSource::ConfigDirEnv] {
             let cfg = root.join("cfg");
             let got = resolve_state_dir(None, Ok((cfg.clone(), source)), || Some(grok.clone()), Path::is_dir);
             assert_eq!(got.unwrap(), cfg.join("ctxviz"), "{source}");
         }
+        // $XDG_CONFIG_HOME/cursor is not a Cursor setting: missing, the Grok
+        // home wins; present (an existing Cursor user), it is kept.
+        let xdg = root.join("xdg/cursor");
+        let got = resolve_state_dir(
+            None,
+            Ok((xdg.clone(), CursorDirSource::XdgConfigHome)),
+            || Some(grok.clone()),
+            Path::is_dir,
+        );
+        assert_eq!(got.unwrap(), grok.join("ctxviz"));
+        std::fs::create_dir_all(&xdg).unwrap();
+        let got = resolve_state_dir(
+            None,
+            Ok((xdg.clone(), CursorDirSource::XdgConfigHome)),
+            || Some(grok.clone()),
+            Path::is_dir,
+        );
+        assert_eq!(got.unwrap(), xdg.join("ctxviz"));
+        // Missing, with no Grok home either: the Cursor path as before.
+        let none = root.join("none/cursor");
+        let got = resolve_state_dir(None, Ok((none.clone(), CursorDirSource::XdgConfigHome)), || None, Path::is_dir);
+        assert_eq!(got.unwrap(), none.join("ctxviz"));
         // An unresolvable Cursor dir stays an error, Grok home or not.
         let got = resolve_state_dir(None, Err(anyhow::anyhow!("HOME is not set")), || Some(grok.clone()), Path::is_dir);
         assert!(format!("{:#}", got.unwrap_err()).contains("HOME is not set"));

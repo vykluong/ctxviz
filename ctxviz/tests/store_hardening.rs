@@ -340,7 +340,17 @@ fn cursor_config_dir_overrides_home() {
     }
     {
         let _cfg = EnvVar::set("CURSOR_CONFIG_DIR", None);
+        let grok = root.0.join("grok");
+        let _grok_env = EnvVar::set("CTXVIZ_GROK_DIR", Some(&grok));
         assert_eq!(store::try_chats_dir().unwrap(), root.0.join("xdg/cursor/chats"));
+        // No Grok home: the XDG Cursor path, as before.
+        assert_eq!(session::try_state_dir().unwrap(), root.0.join("xdg/cursor/ctxviz"));
+        // A Grok home and no XDG Cursor dir: XDG_CONFIG_HOME is not a Cursor
+        // setting, so state goes to the Grok home.
+        std::fs::create_dir_all(&grok).unwrap();
+        assert_eq!(session::try_state_dir().unwrap(), grok.join("ctxviz"));
+        // An existing XDG Cursor dir keeps its state there.
+        std::fs::create_dir_all(root.0.join("xdg/cursor")).unwrap();
         assert_eq!(session::try_state_dir().unwrap(), root.0.join("xdg/cursor/ctxviz"));
     }
     {
