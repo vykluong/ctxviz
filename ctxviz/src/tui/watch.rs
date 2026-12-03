@@ -35,7 +35,7 @@ pub fn followed_store() -> Option<PathBuf> {
     .ok()
     .flatten();
     let select = |cwd: &Path, latest: bool| {
-        let sel = crate::commands::Selection { chat: None, cwd, latest, source };
+        let sel = crate::commands::Selection { chat: None, cwd, latest, source, source_is_flag: false };
         crate::commands::select_session(&sel).ok()
     };
     if let Some(cur) = CurrentSession::read() {

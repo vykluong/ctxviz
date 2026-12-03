@@ -280,11 +280,20 @@ fn chat_id_wins_over_a_same_named_local_folder() {
     // A file or dir of the other source than --source is an error.
     let c = c.unwrap();
     let err = h.snapshot(&["--chat", c.to_str().unwrap(), "--source", "grok"], &[]).unwrap_err();
-    assert!(err.contains("is a Cursor session, but the source is Grok"), "{err}");
-    let err = h.snapshot(&["--chat", g.unwrap().to_str().unwrap(), "--source", "cursor"], &[]).unwrap_err();
-    assert!(err.contains("is a Grok session, but the source is Cursor"), "{err}");
+    assert!(err.contains("is a Cursor session, but --source is Grok"), "{err}");
+    let err = h.snapshot(&["--chat", g.as_ref().unwrap().to_str().unwrap(), "--source", "cursor"], &[]).unwrap_err();
+    assert!(err.contains("is a Grok session, but --source is Cursor"), "{err}");
     let err = h.snapshot(&["--chat", "local", "--source", "cursor"], &[]).unwrap_err();
     assert!(err.contains("holds no Cursor session"), "{err}");
+    // An inherited CTXVIZ_SOURCE yields to an explicit --chat path (the Kitty
+    // split launches `tui --chat <store>` with the parent's environment).
+    let g = g.unwrap();
+    assert_eq!(h.snapshot(&["--chat", c.to_str().unwrap()], &[("CTXVIZ_SOURCE", "grok")]).as_deref(), Ok(CURSOR));
+    assert_eq!(h.snapshot(&["--chat", g.to_str().unwrap()], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(GROK));
+    assert_eq!(h.snapshot(&["--chat", "local"], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(GROK));
+    // The flag still wins over the env and still conflicts.
+    let err = h.snapshot(&["--chat", g.to_str().unwrap(), "--source", "cursor"], &[("CTXVIZ_SOURCE", "grok")]);
+    assert!(err.unwrap_err().contains("is a Grok session, but --source is Cursor"));
 }
 
 #[test]

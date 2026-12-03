@@ -46,7 +46,13 @@ impl StoreArgs {
             Some(s) => Some(s.into()),
             None => statusline::parse_source_env(std::env::var(statusline::SOURCE_ENV).ok().as_deref())?,
         };
-        select_session(&Selection { chat: self.chat.as_deref(), cwd: &cwd, latest: self.latest, source })
+        select_session(&Selection {
+            chat: self.chat.as_deref(),
+            cwd: &cwd,
+            latest: self.latest,
+            source,
+            source_is_flag: self.source.is_some(),
+        })
     }
 }
 
@@ -59,6 +65,11 @@ pub struct Selection<'a> {
     pub latest: bool,
     /// Only this source (`--source` or `CTXVIZ_SOURCE`).
     pub source: Option<SourceKind>,
+    /// Whether `source` came from the `--source` flag rather than the
+    /// environment. Only a flag conflicts with a `--chat` path; an inherited
+    /// `CTXVIZ_SOURCE` yields to it (the Kitty split launches `tui --chat
+    /// <store>` for whatever source `current.json` recorded).
+    pub source_is_flag: bool,
 }
 
 /// A session database that selection may pick.
@@ -74,7 +85,9 @@ struct Candidate {
 /// - `chat`: a path (it has a path separator, names an existing file, or
 ///   names a dir holding `session.sqlite` or `store.db`) is used directly;
 ///   anything else is a session id, looked up as a Grok session, then as a
-///   Cursor agent. A path whose source conflicts with `source` is an error.
+///   Cursor agent. A path whose source conflicts with a `--source` flag is
+///   an error; one that conflicts with `CTXVIZ_SOURCE` is used anyway (for a
+///   dir holding both databases, the env source is preferred).
 /// - `latest`: the most recently written session of any workspace.
 /// - neither: the most recently written session of the workspace `cwd`. A
 ///   Grok session belongs to it when a `workspacePaths` entry of its
@@ -165,14 +178,9 @@ fn select_chat(
     let p = Path::new(chat);
     let has_sep = chat.contains('/') || chat.contains(std::path::MAIN_SEPARATOR);
     if p.is_file() {
-        if let (Some(want), Some(kind)) = (sel.source, db_kind(p)) {
+        if let (Some(want), Some(kind), true) = (sel.source, db_kind(p), sel.source_is_flag) {
             if want != kind {
-                bail!(
-                    "{} is a {} session, but the source is {} (--source or CTXVIZ_SOURCE)",
-                    p.display(),
-                    source_label(kind),
-                    source_label(want)
-                );
+                bail!("{} is a {} session, but --source is {}", p.display(), source_label(kind), source_label(want));
             }
         }
         return Ok(p.to_path_buf());
@@ -183,6 +191,9 @@ fn select_chat(
         if has_sep || !dbs.is_empty() {
             if dbs.is_empty() {
                 bail!("{} has no session.sqlite or store.db", p.display());
+            }
+            if !sel.source_is_flag {
+                return Ok(dbs.iter().find(|f| db_kind(f).is_some_and(allows)).unwrap_or(&dbs[0]).clone());
             }
             return dbs
                 .into_iter()
