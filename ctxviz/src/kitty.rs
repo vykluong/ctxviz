@@ -292,12 +292,31 @@ pub(crate) fn launch_args(
     Ok(args)
 }
 
+/// The `--env` pairs for [`launch_split`]: `CTXVIZ_CURSOR_DIR`,
+/// `CTXVIZ_STATE_DIR` and `CTXVIZ_GROK_DIR`, each only when it resolved.
+/// [`launch_args`] checks every value.
+pub(crate) fn launch_env(
+    cursor_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+    grok_dir: Option<&Path>,
+) -> Vec<(&'static str, String)> {
+    [
+        (crate::store::CTXVIZ_CURSOR_DIR_ENV, cursor_dir),
+        (crate::session::CTXVIZ_STATE_DIR_ENV, state_dir),
+        (crate::source::grok::CTXVIZ_GROK_DIR_ENV, grok_dir),
+    ]
+    .into_iter()
+    .filter_map(|(k, d)| Some((k, d?.to_string_lossy().into_owned())))
+    .collect()
+}
+
 /// Open `ctxviz tui --chat <store> [--theme <theme>] [--theme-file <path>]` in
 /// a vsplit next to the agent window, keeping focus on the agent. Returns the
 /// new window id. Kitty starts the split with its own environment, not ours,
-/// so the resolved Cursor and state dirs are passed as `CTXVIZ_CURSOR_DIR` and
-/// `CTXVIZ_STATE_DIR` (each only when it resolves) for the TUI to use the same
-/// dirs as this process.
+/// so the resolved Cursor, state, and Grok dirs are passed as
+/// `CTXVIZ_CURSOR_DIR`, `CTXVIZ_STATE_DIR` and `CTXVIZ_GROK_DIR` (each only
+/// when it resolves, see [`launch_env`]) for the TUI to use the same dirs as
+/// this process.
 pub fn launch_split(
     k: &Kitty,
     session_id: &str,
@@ -312,15 +331,12 @@ pub fn launch_split(
     }
     check_launch_cwd(cwd)?;
     let exe = std::env::current_exe().context("locating the ctxviz binary")?;
-    let cursor_dir = crate::store::try_cursor_dir().ok().map(|d| d.to_string_lossy().into_owned());
-    let state_dir = crate::session::try_state_dir().ok().map(|d| d.to_string_lossy().into_owned());
-    let mut env = Vec::new();
-    if let Some(d) = &cursor_dir {
-        env.push((crate::store::CTXVIZ_CURSOR_DIR_ENV, d.as_str()));
-    }
-    if let Some(d) = &state_dir {
-        env.push((crate::session::CTXVIZ_STATE_DIR_ENV, d.as_str()));
-    }
+    let env = launch_env(
+        crate::store::try_cursor_dir().ok().as_deref(),
+        crate::session::try_state_dir().ok().as_deref(),
+        crate::source::grok::try_grok_dir().ok().as_deref(),
+    );
+    let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let args = launch_args(agent, session_id, &exe, store, cwd, theme, theme_file, &env)?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = remote(k, &args)?;
@@ -624,6 +640,35 @@ mod tests {
             assert!(!format!("{err}").contains('\x1b'));
         }
         assert!(launch_args(7, "abc", exe, store, Path::new("rel"), None, None, &env).is_err());
+    }
+
+    #[test]
+    fn launch_env_forwards_grok_dir_and_checks_it() {
+        let (c, s, g) = (Path::new("/h/.cursor"), Path::new("/h/.cursor/ctxviz"), Path::new("/h/.grok"));
+        let pairs = |env: &[(&'static str, String)]| env.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>();
+        assert_eq!(
+            pairs(&launch_env(Some(c), Some(s), Some(g))),
+            ["CTXVIZ_CURSOR_DIR=/h/.cursor", "CTXVIZ_STATE_DIR=/h/.cursor/ctxviz", "CTXVIZ_GROK_DIR=/h/.grok"]
+        );
+        assert_eq!(
+            pairs(&launch_env(None, Some(s), Some(g))),
+            ["CTXVIZ_STATE_DIR=/h/.cursor/ctxviz", "CTXVIZ_GROK_DIR=/h/.grok"]
+        );
+        assert_eq!(pairs(&launch_env(Some(c), None, None)), ["CTXVIZ_CURSOR_DIR=/h/.cursor"]);
+        assert!(launch_env(None, None, None).is_empty());
+
+        let (exe, store, cwd) = (Path::new("/bin/ctxviz"), Path::new("/s/store.db"), Path::new("/w"));
+        let env = launch_env(Some(c), Some(s), Some(g));
+        let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let args = launch_args(7, "abc", exe, store, cwd, None, None, &env).unwrap();
+        assert!(args.iter().any(|a| a == "--env=CTXVIZ_GROK_DIR=/h/.grok"), "{args:?}");
+        for bad in ["@selection", "/a/$HOME", " /lead", "/trail ", "/a\nb", "/a\x1bb", "/a\x07b"] {
+            let env = launch_env(Some(c), Some(s), Some(Path::new(bad)));
+            let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            let err = format!("{:#}", launch_args(7, "abc", exe, store, cwd, None, None, &env).unwrap_err());
+            assert!(err.contains("CTXVIZ_GROK_DIR"), "{bad:?}: {err}");
+            assert!(!err.contains('\x1b') && !err.contains('\x07'), "{bad:?}: {err}");
+        }
     }
 
     #[test]

@@ -95,6 +95,28 @@ fn resolve_chat(p: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(p).map_err(|e| format!("--chat {}: {e}", p.display()))
 }
 
+/// The store to show for `cur` when no `--chat` is given, or a message
+/// naming the session's source when there is none to show.
+fn session_store(cur: &CurrentSession) -> Result<PathBuf, String> {
+    use crate::source::SourceKind;
+    match cur.source_kind() {
+        Some(SourceKind::Cursor) => cur.store.clone().ok_or_else(|| "current session has no store path".to_string()),
+        // SEAM(grok reader): the status line records no store for a Grok
+        // session yet. Once the Grok reader exists and the status line writes
+        // the Grok store path to `current.json`, this arm returns it (and
+        // `kitty::launch_split` launches `ctxviz tui --chat <grok store>`).
+        Some(SourceKind::Grok) => cur.store.clone().ok_or_else(|| {
+            "current session is a Grok session; the Grok session view is not available yet \
+             (ctxviz open supports Cursor sessions only for now)"
+                .to_string()
+        }),
+        None => Err(format!(
+            "current session has unknown source {:?}; run ctxviz doctor",
+            crate::text::sanitize_single_line(cur.source.as_deref().unwrap_or_default())
+        )),
+    }
+}
+
 fn open(args: Args) -> Result<(), String> {
     let mut k = kitty::detect().map_err(|reason| {
         format!("not in Kitty ({reason}; a kitty.conf `launch --type=background` needs --allow-remote-control)")
@@ -119,7 +141,7 @@ fn open(args: Args) -> Result<(), String> {
     }
     let store = match args.chat {
         Some(p) => resolve_chat(&p)?,
-        None => cur.store.clone().ok_or("current session has no store path")?,
+        None => session_store(&cur)?,
     };
     let cwd = match cur.cwd.clone() {
         Some(c) => c,
@@ -221,6 +243,27 @@ mod tests {
         assert!(got.is_absolute());
         assert_eq!(got, std::fs::canonicalize(dir.join("store.db")).unwrap());
         assert!(resolve_chat(&dir.join("missing.db")).is_err());
+    }
+
+    #[test]
+    fn session_store_is_source_aware() {
+        let cursor =
+            CurrentSession { session_id: "abc".into(), store: Some("/s/store.db".into()), ..Default::default() };
+        assert_eq!(session_store(&cursor).unwrap(), PathBuf::from("/s/store.db"));
+        let no_store = CurrentSession { store: None, ..cursor.clone() };
+        assert_eq!(session_store(&no_store).unwrap_err(), "current session has no store path");
+
+        let grok = CurrentSession { source: Some("grok".into()), grok_dir: Some("/h/.grok".into()), ..no_store };
+        let err = session_store(&grok).unwrap_err();
+        assert!(err.contains("Grok session view is not available yet"), "{err}");
+        assert!(!err.contains("store path"), "{err}");
+        // SEAM(grok reader): a recorded Grok store path is passed through.
+        let with_store = CurrentSession { store: Some("/h/.grok/s".into()), ..grok.clone() };
+        assert_eq!(session_store(&with_store).unwrap(), PathBuf::from("/h/.grok/s"));
+
+        let odd = CurrentSession { source: Some("cl\x1baude".into()), ..grok };
+        let err = session_store(&odd).unwrap_err();
+        assert!(err.contains("unknown source") && !err.contains('\x1b'), "{err}");
     }
 
     #[test]
