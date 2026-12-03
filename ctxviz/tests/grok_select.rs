@@ -334,7 +334,8 @@ fn chat_id_wins_over_a_same_named_local_folder() {
     assert_eq!(h.snapshot(&["--chat", "local"], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(GROK));
     // An invalid CTXVIZ_SOURCE is ignored with --chat (path or id), but
     // stays an error without it, and an invalid --source flag is an error.
-    for chat in [c.to_str().unwrap(), g.to_str().unwrap(), GROK, CURSOR] {
+    let g_dir = g.parent().unwrap().to_str().unwrap();
+    for chat in [c.to_str().unwrap(), g.to_str().unwrap(), g_dir, GROK, CURSOR] {
         let want = if chat == c.to_str().unwrap() || chat == CURSOR { CURSOR } else { GROK };
         assert_eq!(h.snapshot(&["--chat", chat], &[("CTXVIZ_SOURCE", "bogus")]).as_deref(), Ok(want), "{chat}");
     }
@@ -345,6 +346,33 @@ fn chat_id_wins_over_a_same_named_local_folder() {
     // The flag still wins over the env and still conflicts.
     let err = h.snapshot(&["--chat", g.to_str().unwrap(), "--source", "cursor"], &[("CTXVIZ_SOURCE", "grok")]);
     assert!(err.unwrap_err().contains("is a Grok session, but --source is Cursor"));
+}
+
+#[test]
+fn chat_id_source_env_is_a_preference_and_the_flag_a_constraint() {
+    let (h, g, _) = Home::new("select-chat-id-pref", true, true);
+    // A valid CTXVIZ_SOURCE of the other source falls through to the session.
+    assert_eq!(h.snapshot(&["--chat", GROK], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(GROK));
+    assert_eq!(h.snapshot(&["--chat", CURSOR], &[("CTXVIZ_SOURCE", "grok")]).as_deref(), Ok(CURSOR));
+    // The flag searches only its source, with or without the env.
+    let err = h.snapshot(&["--chat", GROK, "--source", "cursor"], &[]).unwrap_err();
+    assert!(err.contains(&format!("no Cursor session with id {GROK}")), "{err}");
+    let err = h.snapshot(&["--chat", CURSOR, "--source", "grok"], &[("CTXVIZ_SOURCE", "cursor")]).unwrap_err();
+    assert!(err.contains(&format!("no Grok session with id {CURSOR}")), "{err}");
+    // An id found in neither source names both.
+    let missing = "00000000-0000-4000-8000-00000000dead";
+    let err = h.snapshot(&["--chat", missing], &[("CTXVIZ_SOURCE", "cursor")]).unwrap_err();
+    assert!(err.contains(&format!("no Grok or Cursor session with id {missing}")), "{err}");
+    // An id in both sources: the env source is tried first. The Grok copy
+    // under the Cursor id still shows the Grok session id.
+    let g = g.unwrap();
+    let twin = g.parent().unwrap().with_file_name(CURSOR);
+    std::fs::create_dir_all(&twin).unwrap();
+    std::fs::copy(&g, twin.join("session.sqlite")).unwrap();
+    assert_eq!(h.snapshot(&["--chat", CURSOR], &[]).as_deref(), Ok(GROK));
+    assert_eq!(h.snapshot(&["--chat", CURSOR], &[("CTXVIZ_SOURCE", "grok")]).as_deref(), Ok(GROK));
+    assert_eq!(h.snapshot(&["--chat", CURSOR], &[("CTXVIZ_SOURCE", "cursor")]).as_deref(), Ok(CURSOR));
+    assert_eq!(h.snapshot(&["--chat", CURSOR, "--source", "cursor"], &[]).as_deref(), Ok(CURSOR));
 }
 
 #[test]

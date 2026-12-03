@@ -326,7 +326,7 @@ Doctor exits 1 only when it printed a `WARN:` line, and 0 otherwise, including w
 | none | the most recently written session for the current directory, Grok or Cursor |
 | `--cwd <dir>` | the most recently written session for that workspace |
 | `--latest` | the most recently written session in any workspace (overrides `--cwd`) |
-| `--chat <id>` | that session, looked up as a Grok session id first, then as a Cursor agent id |
+| `--chat <id>` | that session, looked up as a Grok session id first, then as a Cursor agent id (see below for `--source`) |
 | `--chat <path>` | a `session.sqlite` or `store.db` file, or a session dir that holds one |
 | `--source cursor\|grok` | only sessions of that source (default: both); `CTXVIZ_SOURCE` sets the same |
 
@@ -335,7 +335,7 @@ The selection rule:
 - A Grok session belongs to a workspace when one of the `workspacePaths` in its `meta.json` names exactly that dir (compared as recorded and canonicalized); a parent or child does not count. A Cursor chat belongs to it when it lives under the workspace's project hash.
 - Sessions rank by their last write: for Grok the later of `updatedAtMs` and the store's file times, for Cursor the file times. A tie goes to Grok.
 - When nothing matches, the error suggests `--latest` and, when Grok sessions exist in a parent or subdirectory of the workspace, counts them and names the nearest.
-- A `--chat` path whose source conflicts with `--source` is an error. One that conflicts with `CTXVIZ_SOURCE` is used anyway, so an inherited variable never blocks an explicit file. With `--chat` and no `--source`, an invalid `CTXVIZ_SOURCE` is ignored; without `--chat` it is an error, and an invalid `--source` is always one.
+- With `--chat`, `--source` is a constraint and `CTXVIZ_SOURCE` only a preference. A `--chat` path whose source conflicts with `--source` is an error; one that conflicts with `CTXVIZ_SOURCE` is used anyway, so an inherited variable never blocks an explicit file. A `--chat` id is looked up only in the `--source` source; with only `CTXVIZ_SOURCE`, in that source first and then the other. With `--chat` and no `--source`, an invalid `CTXVIZ_SOURCE` is ignored; without `--chat` it is an error, and an invalid `--source` is always one.
 
 A session id must match `[A-Za-z0-9._-]{1,128}` and must not start with a dot; anything else is rejected unless it names an existing file or session dir, which is opened directly. The same rule applies to the status line payload's `session_id`.
 

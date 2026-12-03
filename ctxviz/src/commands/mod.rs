@@ -78,9 +78,10 @@ pub struct Selection<'a> {
     /// Only this source (`--source` or `CTXVIZ_SOURCE`).
     pub source: Option<SourceKind>,
     /// Whether `source` came from the `--source` flag rather than the
-    /// environment. Only a flag conflicts with a `--chat` path; an inherited
-    /// `CTXVIZ_SOURCE` yields to it (the Kitty split launches `tui --chat
-    /// <store>` for whatever source `current.json` recorded).
+    /// environment. Only a flag limits `--chat`; an inherited `CTXVIZ_SOURCE`
+    /// yields to a path and only orders the lookup of an id (the Kitty split
+    /// launches `tui --chat <store>` for whatever source `current.json`
+    /// recorded).
     pub source_is_flag: bool,
 }
 
@@ -96,10 +97,13 @@ struct Candidate {
 ///
 /// - `chat`: a path (it has a path separator, names an existing file, or
 ///   names a dir holding `session.sqlite` or `store.db`) is used directly;
-///   anything else is a session id, looked up as a Grok session, then as a
-///   Cursor agent. A path whose source conflicts with a `--source` flag is
-///   an error; one that conflicts with `CTXVIZ_SOURCE` is used anyway (for a
-///   dir holding both databases, the env source is preferred).
+///   anything else is a session id. `CTXVIZ_SOURCE` is a preference and a
+///   `--source` flag a constraint: an id is looked up only in the flag's
+///   source; with only the env, in its source first and then the other;
+///   with neither, as a Grok session, then as a Cursor agent. A path whose
+///   source conflicts with a `--source` flag is an error; one that conflicts
+///   with `CTXVIZ_SOURCE` is used anyway (for a dir holding both databases,
+///   the env source is preferred).
 /// - `latest`: the most recently written session of any workspace.
 /// - neither: the most recently written session of the workspace `cwd`. A
 ///   Grok session belongs to it when a `workspacePaths` entry of its
@@ -127,7 +131,7 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
     let grok_home = grok_dir.as_ref().ok().filter(|d| d.is_dir()).cloned();
     let cursor_fatal = sel.source == Some(SourceKind::Cursor) || grok_home.is_none();
     if let Some(chat) = sel.chat {
-        return select_chat(sel, chat, &grok_dir, cursor_fatal);
+        return select_chat(sel, chat, &grok_dir, grok_home.is_none());
     }
     let allows = |k: SourceKind| sel.source.is_none_or(|s| s == k);
     let ws = (!sel.latest).then(|| Workspace::new(sel.cwd));
@@ -227,7 +231,7 @@ fn select_chat(
     sel: &Selection<'_>,
     chat: &str,
     grok_dir: &anyhow::Result<PathBuf>,
-    cursor_fatal: bool,
+    grok_missing: bool,
 ) -> anyhow::Result<PathBuf> {
     use anyhow::{bail, Context};
     let allows = |k: SourceKind| sel.source.is_none_or(|s| s == k);
@@ -260,27 +264,37 @@ fn select_chat(
     if !text::valid_id(chat) {
         bail!("{chat:?} is neither a session file, a session dir, nor a valid session id");
     }
-    if allows(SourceKind::Grok) {
-        match grok_dir {
-            Ok(dir) => {
-                if let Some(db) = grok::session_db_in(dir, chat) {
-                    return Ok(db);
-                }
-            }
-            Err(e) if sel.source == Some(SourceKind::Grok) => bail!("{e:#}"),
-            Err(_) => {}
-        }
-    }
+    // A `--source` flag limits the lookup to that source; a `CTXVIZ_SOURCE`
+    // alone only says which source to try first.
+    let order = match (sel.source, sel.source_is_flag) {
+        (Some(s), true) => vec![s],
+        (Some(SourceKind::Cursor), false) => vec![SourceKind::Cursor, SourceKind::Grok],
+        _ => vec![SourceKind::Grok, SourceKind::Cursor],
+    };
+    let only = |k: SourceKind| order == [k];
     let mut cursor_err = None;
-    if allows(SourceKind::Cursor) {
-        match store::try_store_for_agent(chat) {
-            Ok(Some(db)) => return Ok(db),
-            Ok(None) => {}
-            Err(e) if cursor_fatal => return Err(e.context(format!("looking up Cursor agent {chat}"))),
-            Err(e) => cursor_err = Some(format!("{e:#}")),
+    for kind in order.iter().copied() {
+        match kind {
+            SourceKind::Grok => match grok_dir {
+                Ok(dir) => {
+                    if let Some(db) = grok::session_db_in(dir, chat) {
+                        return Ok(db);
+                    }
+                }
+                Err(e) if only(SourceKind::Grok) => bail!("{e:#}"),
+                Err(_) => {}
+            },
+            SourceKind::Cursor => match store::try_store_for_agent(chat) {
+                Ok(Some(db)) => return Ok(db),
+                Ok(None) => {}
+                Err(e) if only(SourceKind::Cursor) || grok_missing => {
+                    return Err(e.context(format!("looking up Cursor agent {chat}")))
+                }
+                Err(e) => cursor_err = Some(format!("{e:#}")),
+            },
         }
     }
-    let label = sel.source.map_or("Grok or Cursor", source_label);
+    let label = if order.len() == 1 { source_label(order[0]) } else { "Grok or Cursor" };
     match cursor_err {
         Some(e) => bail!("no {label} session with id {chat} (Cursor: {e})"),
         None => bail!("no {label} session with id {chat}"),
