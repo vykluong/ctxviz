@@ -21,7 +21,7 @@ Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is depreca
 - `ctxviz doctor` has a Grok section: `CTXVIZ_GROK_DIR` and `GROK_HOME`, the Grok home, the `[ui.status_line]` in its `config.toml` (with the section to add when it is missing), the sessions dir `<grok home>/agent-host/sessions` with its session count and newest write, and the source recorded in `current.json`. When only Grok is set up, missing Cursor pieces are `INFO:` instead of `WARN:`.
 - `current.json` records `source` and `grok_dir` for a Grok session. Files written for Cursor sessions are unchanged.
 - `ctxviz open` forwards `CTXVIZ_GROK_DIR` to the Kitty split when the Grok home was set explicitly.
-- The Context Explorer files Grok's `<dynamic_tools>` section (the MCP namespaces) under MCP & dynamic tools, as Grok's own breakdown does, instead of under the Conversation's first context message.
+- The Context Explorer files Grok's `<dynamic_tools>` section (the MCP namespaces) under MCP & dynamic tools, as Grok's own breakdown does, instead of under the Conversation's first context message. Cursor chats keep the Python reference's attribution.
 
 ### Changed
 

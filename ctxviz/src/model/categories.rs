@@ -29,6 +29,8 @@ pub const UNKNOWN_COLOR256: u8 = 250;
 /// (desktop table M0h, plus `dynamic_tools`): (xml tag, category id).
 /// Grok Build wraps the MCP namespaces in `<dynamic_tools>` where Cursor uses
 /// `<dynamic_tool_catalog>`; its breakdown counts them under MCP as well.
+/// Tags in [`GROK_ONLY_SECTION_TAGS`] apply to Grok sessions only, so Cursor
+/// output stays identical to the Python reference.
 pub const SECTION_TAGS: [(&str, &str); 6] = [
     ("rules", "rules"),
     ("agent_skills", "skills"),
@@ -37,6 +39,9 @@ pub const SECTION_TAGS: [(&str, &str); 6] = [
     ("dynamic_tool_catalog", "mcp"),
     ("dynamic_tools", "mcp"),
 ];
+
+/// [`SECTION_TAGS`] entries carved out of Grok sessions only.
+pub const GROK_ONLY_SECTION_TAGS: [&str; 1] = ["dynamic_tools"];
 
 pub fn category(id: &str) -> Option<&'static CategoryDef> {
     CATEGORIES.iter().find(|c| c.id == id)
