@@ -29,6 +29,11 @@ pub enum WatchEvent {
 /// `current.json` (the status line has not run yet), the most recently
 /// written session of any source and workspace. `CTXVIZ_SOURCE` narrows both.
 pub fn followed_store() -> Option<PathBuf> {
+    try_followed_store().ok()
+}
+
+/// [`followed_store`], with the reason when there is none.
+pub fn try_followed_store() -> Result<PathBuf, String> {
     let source = crate::commands::statusline::parse_source_env(
         std::env::var(crate::commands::statusline::SOURCE_ENV).ok().as_deref(),
     )
@@ -36,7 +41,7 @@ pub fn followed_store() -> Option<PathBuf> {
     .flatten();
     let select = |cwd: &Path, latest: bool| {
         let sel = crate::commands::Selection { chat: None, cwd, latest, source, source_is_flag: false };
-        crate::commands::select_session(&sel).ok()
+        crate::commands::select_session(&sel).map_err(|e| format!("{e:#}"))
     };
     if let Some(cur) = CurrentSession::read() {
         let grok_db = || {
@@ -48,12 +53,17 @@ pub fn followed_store() -> Option<PathBuf> {
             None if cur.source_kind() == Some(SourceKind::Grok) => grok_db(),
             None => None,
         };
-        if found.is_some() {
-            return found;
+        if let Some(p) = found {
+            return Ok(p);
         }
-        return cur.cwd.as_deref().and_then(|cwd| select(cwd, false));
+        let gone =
+            format!("the session in current.json ({}) is gone", crate::text::sanitize_single_line(&cur.session_id));
+        return match cur.cwd.as_deref() {
+            Some(cwd) => select(cwd, false).map_err(|e| format!("{gone}: {e}")),
+            None => Err(format!("{gone}, and current.json records no workspace to pick another session from")),
+        };
     }
-    select(&std::env::current_dir().unwrap_or_default(), true)
+    select(&std::env::current_dir().unwrap_or_default(), true).map_err(|e| format!("no session found: {e}"))
 }
 
 /// Spawn the watcher. `Some(store)` pins it; `None` follows `current.json`.
@@ -116,10 +126,19 @@ impl Watched {
 
 fn run(pinned: Option<PathBuf>, tx: Sender<WatchEvent>) {
     let follow = pinned.is_none();
-    let mut cur = pinned.or_else(followed_store).map(Watched::new);
-    if cur.is_none() && tx.send(WatchEvent::Error("no session found (current.json empty)".into())).is_err() {
-        return;
-    }
+    let first = match pinned {
+        Some(p) => Ok(p),
+        None => try_followed_store(),
+    };
+    let mut cur = match first {
+        Ok(p) => Some(Watched::new(p)),
+        Err(e) => {
+            if tx.send(WatchEvent::Error(e)).is_err() {
+                return;
+            }
+            None
+        }
+    };
     let mut last_follow = Instant::now();
     loop {
         if follow && last_follow.elapsed() >= FOLLOW_POLL {

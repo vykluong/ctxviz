@@ -627,8 +627,12 @@ fn followed_store_stays_in_the_workspace_when_the_session_is_gone() {
     };
     record(Some(&ws));
     assert_eq!(ctxviz::tui::watch::followed_store(), None);
+    let err = ctxviz::tui::watch::try_followed_store().unwrap_err();
+    assert!(err.starts_with("the session in current.json (agent-gone) is gone: "), "{err}");
     record(None);
     assert_eq!(ctxviz::tui::watch::followed_store(), None);
+    let err = ctxviz::tui::watch::try_followed_store().unwrap_err();
+    assert!(err.contains("is gone, and current.json records no workspace") && !err.contains("empty"), "{err}");
     let same = make_store_in(&a, &store::project_hash(&ws), "agent-same");
     record(Some(&ws));
     assert_eq!(ctxviz::tui::watch::followed_store(), Some(same));
