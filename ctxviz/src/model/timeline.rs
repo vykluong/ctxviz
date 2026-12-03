@@ -173,18 +173,26 @@ impl Timeline {
     }
 
     /// [`load_or_scan`](Self::load_or_scan) for the status line, which runs
-    /// on every tick: `None` instead of a full scan when there is no usable
-    /// cache and either the state dir cannot be written or the cache file is
-    /// there but over [`session::MAX_STATE_BYTES`] (a Cursor cache is not
-    /// bounded, and a few fat Grok checkpoints can pass the cap). Either way
-    /// the scan could not be read back, so it would repeat on every tick.
-    /// The first tick still scans and saves; later ticks skip the trend. An
-    /// empty `agent_id` gives `None`.
+    /// on every tick; see [`load_or_scan_cached_at`](Self::load_or_scan_cached_at).
+    /// An empty `agent_id` gives `None`.
     pub fn load_or_scan_cached<'a>(store: impl Into<SessionRef<'a>>, agent_id: &str) -> Result<Option<Timeline>> {
         if agent_id.is_empty() {
             return Ok(None);
         }
-        Timeline::load_or_scan_inner(store.into(), &cache_path(agent_id), true)
+        Timeline::load_or_scan_cached_at(store, &cache_path(agent_id))
+    }
+
+    /// [`load_or_scan_at`](Self::load_or_scan_at) for the status line: `None`
+    /// instead of a full scan when there is no usable cache and the state dir
+    /// cannot be written (a scan that can never be saved would repeat on
+    /// every tick). For Grok, a cache that is missing, unreadable, or over
+    /// [`session::MAX_STATE_BYTES`] is rebuilt, bounded (see
+    /// [`bound_grok_cache`](Self::bound_grok_cache)) and saved over the old
+    /// file; the trend is skipped (`None`) only when that rebuilt cache
+    /// cannot be saved or read back. A Cursor cache is not bounded: one that
+    /// cannot be read back is rescanned on each tick, as before.
+    pub fn load_or_scan_cached_at<'a>(store: impl Into<SessionRef<'a>>, path: &Path) -> Result<Option<Timeline>> {
+        Timeline::load_or_scan_inner(store.into(), path, true)
     }
 
     fn load_or_scan_inner(store: SessionRef<'_>, path: &Path, need_saveable: bool) -> Result<Option<Timeline>> {
@@ -193,22 +201,24 @@ impl Timeline {
             Some(c) if c.is_valid_for(store)? => (c.clone(), true),
             _ => (Timeline::new(store), false),
         };
-        if need_saveable && !from_cache {
-            let oversized = cached.is_none()
-                && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > session::MAX_STATE_BYTES);
-            if oversized || !path.parent().is_some_and(session::dir_writable) {
-                return Ok(None);
-            }
+        if need_saveable && !from_cache && !path.parent().is_some_and(session::dir_writable) {
+            return Ok(None);
         }
         t.extend(store)?;
         if from_cache && !t.has_latest_root(store)? {
             t = Timeline::scan(store)?;
         }
-        if matches!(store, SessionRef::Grok(_)) {
+        let grok = matches!(store, SessionRef::Grok(_));
+        if grok {
             t.bound_grok_cache()?;
         }
         if cached.as_ref() != Some(&t) {
-            let _ = t.save(path);
+            let saved = t.save(path).is_ok();
+            // A rebuilt Grok cache that cannot be read back would be rebuilt
+            // again on every tick.
+            if need_saveable && grok && !from_cache && !(saved && Timeline::load(path).is_some()) {
+                return Ok(None);
+            }
         }
         Ok(Some(t))
     }

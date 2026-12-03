@@ -4,7 +4,8 @@
 //! malformed, and oversized sidecars, a session with no root usage, hostile
 //! text, turns whose counts match but token sums do not, turn-number gaps,
 //! repeated ids, tied end times, the cache staying raw, and the Grok status
-//! line trend (skipped when its cache cannot be read back). Every value
+//! line trend (an oversized cache is rebuilt; skipped only when the rebuilt
+//! cache cannot be saved or read back). Every value
 //! is invented (see `tests/common`). Binaries run with a temp `HOME` and
 //! every dir variable removed, so the real `~/.cursor` and `~/.grok` are
 //! never read or written.
@@ -566,25 +567,50 @@ fn a_read_only_state_dir_skips_the_trend() {
 }
 
 #[test]
-fn an_oversized_cache_in_a_writable_state_dir_skips_the_trend() {
+fn an_oversized_cache_is_replaced_and_the_trend_recovers() {
     let root = TempDir::new("grok-tl-oversized-cache");
     std::fs::create_dir_all(root.join("home")).unwrap();
     let b = grok_turns_session(&root.join("grok"));
     b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
     b.finish();
-    // A cache that was saved but cannot be read back (over the cap): a tick
-    // must not scan and save it again.
+    // A cache over the cap (an old or fat one) cannot be read back: the tick
+    // rebuilds a bounded cache in its place and shows the trend.
     let state = root.join("state");
     std::fs::create_dir(&state).unwrap();
     let cache = state.join(format!("{}.json", st::SESSION_ID));
-    let big = vec![b' '; ctxviz::session::MAX_STATE_BYTES as usize + 1];
-    std::fs::write(&cache, &big).unwrap();
+    std::fs::write(&cache, vec![b' '; ctxviz::session::MAX_STATE_BYTES as usize + 1]).unwrap();
     let grok = root.join("grok");
-    let out = run_with(&root, &[("CTXVIZ_GROK_DIR", &grok), ("CTXVIZ_STATE_DIR", &state)], &grok_payload());
+    let envs = [("CTXVIZ_GROK_DIR", grok.as_path()), ("CTXVIZ_STATE_DIR", state.as_path())];
+    let out = run_with(&root, &envs, &grok_payload());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(!text.contains("trend") && !text.trim().is_empty(), "{text}");
-    assert_eq!(std::fs::read(&cache).unwrap(), big);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("trend"));
+    assert!(std::fs::metadata(&cache).unwrap().len() <= ctxviz::session::MAX_STATE_BYTES);
+    let saved = Timeline::load(&cache).expect("the rebuilt cache reads back");
+    // The next tick extends the saved cache.
+    let out = run_with(&root, &envs, &grok_payload());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("trend"));
+    assert_eq!(Timeline::load(&cache), Some(saved));
+}
+
+#[test]
+fn a_grok_cache_that_cannot_be_saved_or_read_back_skips_the_trend() {
+    let home = TempDir::new("grok-tl-unsaveable");
+    let b = grok_turns_session(&home);
+    b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
+    let store = GrokStore::open(b.finish()).unwrap();
+    let state = TempDir::new("grok-tl-unsaveable-state");
+
+    // Unreadable (a directory in its place) and cannot be replaced.
+    let dir = state.join("dir.json");
+    std::fs::create_dir(&dir).unwrap();
+    assert_eq!(Timeline::load_or_scan_cached_at(&store, &dir).unwrap(), None);
+    assert!(dir.is_dir());
+
+    // Unreadable (not JSON) but replaceable: rebuilt and shown.
+    let junk = state.join("junk.json");
+    std::fs::write(&junk, b"not json").unwrap();
+    let t = Timeline::load_or_scan_cached_at(&store, &junk).unwrap().expect("trend");
+    assert_eq!(Timeline::load(&junk), Some(t));
 }
 
 #[test]
