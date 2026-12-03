@@ -48,7 +48,7 @@ pub const MAX_BLOB_BYTES: i64 = 64 * 1024 * 1024;
 /// Upper bound on the hex-encoded meta value.
 pub const MAX_META_BYTES: i64 = 16 * 1024 * 1024;
 
-fn value_bytes(v: ValueRef<'_>) -> Vec<u8> {
+pub(crate) fn value_bytes(v: ValueRef<'_>) -> Vec<u8> {
     match v {
         ValueRef::Blob(b) | ValueRef::Text(b) => b.to_vec(),
         _ => Vec::new(),
@@ -56,7 +56,7 @@ fn value_bytes(v: ValueRef<'_>) -> Vec<u8> {
 }
 
 /// Defensive settings for a connection to an untrusted database.
-fn harden(conn: &Connection) -> Result<()> {
+pub(crate) fn harden(conn: &Connection) -> Result<()> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.pragma_update(None, "trusted_schema", "OFF")?;
     conn.pragma_update(None, "query_only", 1)?;

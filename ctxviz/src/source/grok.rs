@@ -1,9 +1,30 @@
-//! Grok Build TUI backend. Only the home dir resolution exists so far; the
-//! session reader plugs in once a real session store has been captured.
+//! Grok Build TUI backend: home dir resolution and the session reader.
+//!
+//! Grok 2.x runs sessions through its agent host and keeps each one in
+//! `<grok home>/agent-host/sessions/<session id>/session.sqlite` (WAL mode),
+//! with sidecar files (`meta.json`, `usage.json`, ...) in the same dir. The
+//! database has two key/value tables:
+//!
+//! - `ItemTable(key, value)`: key `agentHost:sessionManifest` holds JSON
+//!   whose `latestRootBlobIdHex` names the latest root; `agentHost:turnModel`
+//!   and `agentHost:listingProjection` hold the model and the title.
+//! - `cursorDiskKV(key, value)`: content-addressed blobs under
+//!   `agentKv:blob:<sha256 hex>`.
+//!
+//! Root and message blobs have the same format as cursor-agent's, so the
+//! decoding in [`super::cursor`] and [`crate::model::breakdown`] is reused;
+//! only the location and the table access differ.
 
-use anyhow::{bail, Result};
+use super::{CheckpointRoot, DetailsLookup, SessionHead};
+use crate::model::breakdown::{self, RootInfo};
+use crate::store::{harden, value_bytes, MetaRow, MAX_BLOB_BYTES, MAX_META_BYTES};
+use crate::text;
+use anyhow::{bail, Context, Result};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use serde::Deserialize;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// ctxviz's own override for the Grok home, for when the shell's `GROK_HOME`
 /// is not the one the TUI uses.
@@ -66,6 +87,252 @@ pub fn try_grok_dir_with_source() -> Result<(PathBuf, GrokDirSource)> {
 /// [`try_grok_dir_with_source`] without the source.
 pub fn try_grok_dir() -> Result<PathBuf> {
     Ok(try_grok_dir_with_source()?.0)
+}
+
+/// File name of a Grok session database.
+pub const SESSION_DB: &str = "session.sqlite";
+
+/// `ItemTable` key of the session manifest.
+pub const MANIFEST_KEY: &str = "agentHost:sessionManifest";
+/// `ItemTable` key of the turn model (`{"modelId": ...}`).
+pub const TURN_MODEL_KEY: &str = "agentHost:turnModel";
+/// `ItemTable` key of the session listing (`{"title": ...}`).
+pub const LISTING_KEY: &str = "agentHost:listingProjection";
+/// `cursorDiskKV` key prefix of a blob; the blob id (sha256 hex) follows.
+pub const BLOB_PREFIX: &str = "agentKv:blob:";
+
+/// `<grok dir>/agent-host/sessions`.
+pub fn sessions_dir(grok_dir: &Path) -> PathBuf {
+    grok_dir.join("agent-host").join("sessions")
+}
+
+/// `<grok dir>/agent-host/sessions/<id>/session.sqlite` when it is a file.
+/// An id that is not [`text::valid_id`] finds nothing.
+pub fn session_db_in(grok_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    if !text::valid_id(session_id) {
+        return None;
+    }
+    Some(sessions_dir(grok_dir).join(session_id).join(SESSION_DB)).filter(|p| p.is_file())
+}
+
+/// [`session_db_in`] under the resolved Grok home; an invalid id or an
+/// unusable home is an error.
+pub fn try_session_db(session_id: &str) -> Result<Option<PathBuf>> {
+    if !text::valid_id(session_id) {
+        bail!("invalid session id {session_id:?}");
+    }
+    Ok(session_db_in(&try_grok_dir()?, session_id))
+}
+
+/// Whether `path` names a Grok session database (by file name; the open
+/// still checks the schema).
+pub fn is_session_db(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == SESSION_DB)
+}
+
+/// The `agentHost:sessionManifest` JSON. Unknown keys are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub session_id: Option<String>,
+    pub latest_root_blob_id_hex: Option<String>,
+    pub created_at_ms: Option<u64>,
+}
+
+/// A row of `cursorDiskKV` under [`BLOB_PREFIX`].
+#[derive(Debug, Clone)]
+pub struct GrokBlobRow {
+    pub rowid: i64,
+    /// Blob id (the key without [`BLOB_PREFIX`]).
+    pub id: String,
+    /// Empty when the value exceeds [`MAX_BLOB_BYTES`].
+    pub data: Vec<u8>,
+}
+
+/// Read-only access to one Grok `session.sqlite`.
+pub struct GrokStore {
+    pub path: PathBuf,
+    conn: Connection,
+}
+
+impl GrokStore {
+    /// Open with the same hardening as [`crate::store::Store::open`]:
+    /// read-only, no mutex, 50 ms busy timeout, `SQLITE_DBCONFIG_DEFENSIVE`,
+    /// `trusted_schema=OFF`, `query_only=1`. Fails unless `ItemTable` and
+    /// `cursorDiskKV` are real tables.
+    ///
+    /// Open mode: a plain `SQLITE_OPEN_READ_ONLY` open, not `immutable=1`.
+    /// The read-only connection takes the normal WAL read locks and reads
+    /// through `-wal`/`-shm`, so every query sees one committed snapshot even
+    /// while Grok writes. `immutable=1` skips both the WAL and all locking:
+    /// it would miss everything not yet checkpointed into the main file (a
+    /// stale read) and could read pages mid-checkpoint (a torn read), and
+    /// neither is detectable afterwards. The main file is never written
+    /// (`READ_ONLY` plus `query_only`). The cost is the same as for Cursor
+    /// stores: when Grok has closed the session cleanly, no `-wal`/`-shm`
+    /// exist and the bundled SQLite creates an empty `-wal` and a `-shm`
+    /// next to the database; while the session is live they already exist.
+    /// The capture's `SQLITE_CANTOPEN` came from the macOS `sqlite3` CLI,
+    /// which refuses to create those files from a read-only connection; the
+    /// bundled SQLite does not.
+    pub fn open(path: impl AsRef<Path>) -> Result<GrokStore> {
+        let path = path.as_ref().to_path_buf();
+        let conn =
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+                .with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(Duration::from_millis(50))?;
+        harden(&conn).with_context(|| format!("hardening connection to {}", path.display()))?;
+        for table in ["ItemTable", "cursorDiskKV"] {
+            let kind: Option<String> = conn
+                .query_row("select type from sqlite_master where name=?", [table], |r| r.get(0))
+                .optional()
+                .with_context(|| format!("reading schema of {}", path.display()))?;
+            match kind.as_deref() {
+                Some("table") => {}
+                Some(other) => bail!("{}: `{table}` is a {other}, not a table", path.display()),
+                None => bail!("{}: no `{table}` table; not a Grok session store", path.display()),
+            }
+        }
+        Ok(GrokStore { path, conn })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Raw `ItemTable` value for `key`, capped at [`MAX_META_BYTES`].
+    pub fn item(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        let row = self
+            .conn
+            .query_row(
+                "select octet_length(value), case when octet_length(value) <= ?2 then value end \
+                 from ItemTable where key=?1",
+                rusqlite::params![key, MAX_META_BYTES],
+                |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), value_bytes(r.get_ref(1)?))),
+            )
+            .optional()?;
+        match row {
+            Some((len, _)) if len > MAX_META_BYTES => bail!("{key} is {len} bytes (limit {MAX_META_BYTES})"),
+            Some((_, data)) => Ok(Some(data)),
+            None => Ok(None),
+        }
+    }
+
+    /// `ItemTable` value for `key` parsed as JSON; `None` when absent.
+    fn item_json<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
+        let Some(data) = self.item(key)? else { return Ok(None) };
+        serde_json::from_slice(&data).with_context(|| format!("{key} is not the expected JSON")).map(Some)
+    }
+
+    /// The session manifest, or `None` when the row is missing.
+    pub fn manifest(&self) -> Result<Option<Manifest>> {
+        self.item_json(MANIFEST_KEY)
+    }
+
+    /// Cheap probe for change detection.
+    pub fn latest_root_id(&self) -> Result<Option<String>> {
+        Ok(self.manifest()?.and_then(|m| m.latest_root_blob_id_hex).filter(|id| !id.is_empty()))
+    }
+
+    /// Session metadata in Cursor's [`MetaRow`] shape: id, title, model, and
+    /// the latest root id; other fields stay `None`. Unreadable optional rows
+    /// (title, model) are left out rather than failing the read.
+    pub fn meta(&self) -> Result<MetaRow> {
+        let manifest = self.manifest()?.unwrap_or_default();
+        let str_field = |key: &str, field: &str| -> Option<String> {
+            let v: serde_json::Value = self.item_json(key).ok()??;
+            v.get(field)?.as_str().map(str::to_owned)
+        };
+        Ok(MetaRow {
+            agent_id: manifest.session_id,
+            name: str_field(LISTING_KEY, "title"),
+            latest_root_blob_id: manifest.latest_root_blob_id_hex,
+            last_used_model: str_field(TURN_MODEL_KEY, "modelId"),
+            ..Default::default()
+        })
+    }
+
+    /// Blob data by id (sha256 hex); an error when it exceeds [`MAX_BLOB_BYTES`].
+    pub fn blob(&self, id: &str) -> Result<Option<Vec<u8>>> {
+        let row = self
+            .conn
+            .query_row(
+                "select octet_length(value), case when octet_length(value) <= ?2 then value end \
+                 from cursorDiskKV where key=?1",
+                rusqlite::params![format!("{BLOB_PREFIX}{id}"), MAX_BLOB_BYTES],
+                |r| Ok((r.get::<_, Option<i64>>(0)?.unwrap_or(0), value_bytes(r.get_ref(1)?))),
+            )
+            .optional()?;
+        match row {
+            Some((len, _)) if len > MAX_BLOB_BYTES => bail!("blob {id} is {len} bytes (limit {MAX_BLOB_BYTES})"),
+            Some((_, data)) => Ok(Some(data)),
+            None => Ok(None),
+        }
+    }
+
+    /// Stream blob rows with `rowid > after_rowid` in rowid order. Oversized
+    /// values are passed with empty `data`. Non-blob keys are skipped.
+    pub fn for_each_row(&self, after_rowid: i64, mut f: impl FnMut(GrokBlobRow) -> Result<()>) -> Result<()> {
+        let mut st = self.conn.prepare_cached(
+            "select rowid, substr(key, ?3), case when octet_length(value) <= ?2 then value end \
+             from cursorDiskKV where rowid > ?1 and substr(key, 1, ?4) = ?5 order by rowid",
+        )?;
+        let start = BLOB_PREFIX.len() as i64 + 1;
+        let mut rows = st.query(rusqlite::params![after_rowid, MAX_BLOB_BYTES, start, start - 1, BLOB_PREFIX])?;
+        while let Some(r) = rows.next()? {
+            f(GrokBlobRow { rowid: r.get(0)?, id: r.get(1)?, data: value_bytes(r.get_ref(2)?) })?;
+        }
+        Ok(())
+    }
+
+    pub fn max_rowid(&self) -> Result<i64> {
+        Ok(self.conn.query_row("select coalesce(max(rowid), 0) from cursorDiskKV", [], |r| r.get(0))?)
+    }
+}
+
+/// manifest -> latestRootBlobIdHex -> root blob -> full root decode.
+pub fn head(store: &GrokStore) -> Result<Option<SessionHead>> {
+    let meta = store.meta()?;
+    let Some(root_id) = meta.latest_root_blob_id.clone().filter(|id| !id.is_empty()) else { return Ok(None) };
+    let Some(root) = store.blob(&root_id)? else { return Ok(None) };
+    let root = breakdown::decode_root(&root).context("decoding latest root blob")?;
+    Ok(Some(SessionHead { meta, root }))
+}
+
+/// manifest -> latestRootBlobIdHex -> root blob -> field 5 only.
+pub fn token_details(store: &GrokStore) -> Result<DetailsLookup> {
+    let Some(root_id) = store.latest_root_id().context("reading the session manifest")? else {
+        return Ok(DetailsLookup::Missing);
+    };
+    // As for Cursor: a root id whose blob is not visible yet is transient.
+    let blob = store.blob(&root_id)?.with_context(|| format!("root blob {root_id} not visible yet"))?;
+    Ok(match breakdown::token_details_only(&blob) {
+        Ok(Some(td)) => DetailsLookup::Found(td),
+        Ok(None) => DetailsLookup::Missing,
+        Err(e) => DetailsLookup::Undecodable(e.context("decoding root token details")),
+    })
+}
+
+/// Blob `id`, decoded if it is a root.
+pub fn checkpoint_root(store: &GrokStore, id: &str) -> Result<Option<RootInfo>> {
+    Ok(store.blob(id)?.as_deref().and_then(super::cursor::decode_checkpoint))
+}
+
+/// Field 26 of blob `id`, read without a full root decode.
+pub fn root_created_at(store: &GrokStore, id: &str) -> Result<Option<u64>> {
+    Ok(store.blob(id)?.as_deref().and_then(super::cursor::created_at))
+}
+
+/// Stream blobs with rowid > `after_rowid` in rowid order, decoding roots.
+pub fn for_each_checkpoint(
+    store: &GrokStore,
+    after_rowid: i64,
+    mut f: impl FnMut(i64, Option<CheckpointRoot>) -> Result<()>,
+) -> Result<()> {
+    store.for_each_row(after_rowid, |row| {
+        let root = super::cursor::decode_checkpoint(&row.data).map(|info| CheckpointRoot { id: row.id, info });
+        f(row.rowid, root)
+    })
 }
 
 #[cfg(test)]

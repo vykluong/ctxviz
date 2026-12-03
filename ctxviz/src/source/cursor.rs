@@ -38,7 +38,7 @@ fn maybe_root(data: &[u8]) -> bool {
 
 /// Full decode of `data` if it is a root blob; `None` for message blobs,
 /// other records, and roots that fail to decode.
-fn decode_checkpoint(data: &[u8]) -> Option<RootInfo> {
+pub(super) fn decode_checkpoint(data: &[u8]) -> Option<RootInfo> {
     if !maybe_root(data) || !schema::is_root(data) {
         return None;
     }
@@ -46,7 +46,7 @@ fn decode_checkpoint(data: &[u8]) -> Option<RootInfo> {
 }
 
 /// Field 26 of a root blob.
-fn created_at(data: &[u8]) -> Option<u64> {
+pub(super) fn created_at(data: &[u8]) -> Option<u64> {
     pb::find_first(data, schema::root::CREATED_AT).ok()??.as_u64()
 }
 

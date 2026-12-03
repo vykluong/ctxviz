@@ -1,10 +1,10 @@
 //! Session sources: one chat session, whichever agent CLI wrote it.
 //!
-//! Backends are dispatched with plain enums, not trait objects. Only the
-//! Cursor backend exists today ([`cursor`], over [`crate::store::Store`]).
-//! Adding a backend means a new [`SourceKind`] variant (already reserved for
-//! Grok), a new variant on [`SessionStore`] and [`SessionRef`], and one match
-//! arm per method below.
+//! Backends are dispatched with plain enums, not trait objects: Cursor
+//! ([`cursor`], over [`crate::store::Store`]) and Grok ([`grok`], over
+//! [`grok::GrokStore`]). Adding a backend means a new [`SourceKind`] variant,
+//! a new variant on [`SessionStore`] and [`SessionRef`], and one match arm per
+//! method below.
 //!
 //! The model layer ([`crate::model`]) takes a [`SessionRef`], a cheap `Copy`
 //! borrowed view. Both `&Store` and `&SessionStore` convert into it, so
@@ -16,6 +16,7 @@ pub mod grok;
 use crate::model::breakdown::{RootInfo, TokenDetails};
 use crate::store::{MetaRow, Store, WriteStamp};
 use anyhow::Result;
+use grok::GrokStore;
 use std::path::Path;
 
 /// Which agent CLI wrote a session.
@@ -44,13 +45,24 @@ impl std::fmt::Display for SourceKind {
 /// An open session store, owned.
 pub enum SessionStore {
     Cursor(Store),
+    Grok(GrokStore),
 }
 
 impl SessionStore {
     /// Open the session store at `path`. The single open point for commands
-    /// and the TUI; every store is a Cursor `store.db` today.
+    /// and the TUI: a file named `session.sqlite` is a Grok session, anything
+    /// else a Cursor `store.db`.
     pub fn open(path: impl AsRef<Path>) -> Result<SessionStore> {
-        SessionStore::open_cursor(path)
+        if grok::is_session_db(path.as_ref()) {
+            SessionStore::open_grok(path)
+        } else {
+            SessionStore::open_cursor(path)
+        }
+    }
+
+    /// Open a Grok `session.sqlite` (see [`GrokStore::open`]).
+    pub fn open_grok(path: impl AsRef<Path>) -> Result<SessionStore> {
+        Ok(SessionStore::Grok(GrokStore::open(path)?))
     }
 
     /// Open a Cursor `store.db` (see [`Store::open`]).
@@ -70,6 +82,7 @@ impl SessionStore {
     pub fn path(&self) -> &Path {
         match self {
             SessionStore::Cursor(s) => &s.path,
+            SessionStore::Grok(s) => &s.path,
         }
     }
 
@@ -88,6 +101,13 @@ impl From<Store> for SessionStore {
 #[derive(Clone, Copy)]
 pub enum SessionRef<'a> {
     Cursor(&'a Store),
+    Grok(&'a GrokStore),
+}
+
+impl<'a> From<&'a GrokStore> for SessionRef<'a> {
+    fn from(store: &'a GrokStore) -> SessionRef<'a> {
+        SessionRef::Grok(store)
+    }
 }
 
 impl<'a> From<&'a Store> for SessionRef<'a> {
@@ -100,6 +120,7 @@ impl<'a> From<&'a SessionStore> for SessionRef<'a> {
     fn from(store: &'a SessionStore) -> SessionRef<'a> {
         match store {
             SessionStore::Cursor(s) => SessionRef::Cursor(s),
+            SessionStore::Grok(s) => SessionRef::Grok(s),
         }
     }
 }
@@ -156,12 +177,14 @@ impl<'a> SessionRef<'a> {
     pub fn kind(self) -> SourceKind {
         match self {
             SessionRef::Cursor(_) => SourceKind::Cursor,
+            SessionRef::Grok(_) => SourceKind::Grok,
         }
     }
 
     pub fn path(self) -> &'a Path {
         match self {
             SessionRef::Cursor(s) => &s.path,
+            SessionRef::Grok(s) => &s.path,
         }
     }
 
@@ -169,6 +192,7 @@ impl<'a> SessionRef<'a> {
     pub fn write_stamp(self) -> WriteStamp {
         match self {
             SessionRef::Cursor(s) => crate::store::last_write(&s.path),
+            SessionRef::Grok(s) => crate::store::last_write(&s.path),
         }
     }
 
@@ -177,6 +201,7 @@ impl<'a> SessionRef<'a> {
     pub fn head(self) -> Result<Option<SessionHead>> {
         match self {
             SessionRef::Cursor(s) => cursor::head(s),
+            SessionRef::Grok(s) => grok::head(s),
         }
     }
 
@@ -184,6 +209,7 @@ impl<'a> SessionRef<'a> {
     pub fn token_details(self) -> Result<DetailsLookup> {
         match self {
             SessionRef::Cursor(s) => cursor::token_details(s),
+            SessionRef::Grok(s) => grok::token_details(s),
         }
     }
 
@@ -197,17 +223,20 @@ impl<'a> SessionRef<'a> {
     pub fn message(self, id: &str) -> Result<Option<Vec<u8>>> {
         match self {
             SessionRef::Cursor(s) => s.blob(id),
+            SessionRef::Grok(s) => s.blob(id),
         }
     }
 
     // ----------------------------------------------------------------------
     // Checkpoint scanning for the timeline. Positions are backend-defined,
-    // strictly increasing in write order, and start above 0 (Cursor: rowid).
+    // strictly increasing in write order, and start above 0 (both backends:
+    // the SQLite rowid of the blob row).
 
     /// Id of the latest checkpoint (cheap change probe).
     pub fn latest_root_id(self) -> Result<Option<String>> {
         match self {
             SessionRef::Cursor(s) => s.latest_root_id(),
+            SessionRef::Grok(s) => s.latest_root_id(),
         }
     }
 
@@ -216,6 +245,7 @@ impl<'a> SessionRef<'a> {
     pub fn checkpoint_root(self, id: &str) -> Result<Option<RootInfo>> {
         match self {
             SessionRef::Cursor(s) => cursor::checkpoint_root(s, id),
+            SessionRef::Grok(s) => grok::checkpoint_root(s, id),
         }
     }
 
@@ -224,6 +254,7 @@ impl<'a> SessionRef<'a> {
     pub fn root_created_at(self, id: &str) -> Result<Option<u64>> {
         match self {
             SessionRef::Cursor(s) => cursor::root_created_at(s, id),
+            SessionRef::Grok(s) => grok::root_created_at(s, id),
         }
     }
 
@@ -231,6 +262,7 @@ impl<'a> SessionRef<'a> {
     pub fn max_pos(self) -> Result<i64> {
         match self {
             SessionRef::Cursor(s) => s.max_rowid(),
+            SessionRef::Grok(s) => s.max_rowid(),
         }
     }
 
@@ -244,6 +276,7 @@ impl<'a> SessionRef<'a> {
     ) -> Result<()> {
         match self {
             SessionRef::Cursor(s) => cursor::for_each_checkpoint(s, after_pos, f),
+            SessionRef::Grok(s) => grok::for_each_checkpoint(s, after_pos, f),
         }
     }
 }

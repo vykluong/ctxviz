@@ -169,6 +169,111 @@ impl StoreBuilder {
 }
 
 // --------------------------------------------------------------------------
+// Grok session builder
+
+/// Writes a Grok session database at
+/// `<grok dir>/agent-host/sessions/<id>/session.sqlite`: `ItemTable(key,
+/// value)` for the manifest and listing rows, `cursorDiskKV(key, value)` for
+/// blobs under `agentKv:blob:<id>`. Rows get rowids in call order. Every
+/// value is invented; nothing is copied from a real session.
+pub struct GrokSessionBuilder {
+    pub path: PathBuf,
+    conn: Connection,
+}
+
+impl GrokSessionBuilder {
+    /// Create the session dir and database under `grok_dir`.
+    pub fn create(grok_dir: &Path, session_id: &str) -> GrokSessionBuilder {
+        let dir = grok_dir.join("agent-host/sessions").join(session_id);
+        std::fs::create_dir_all(&dir).unwrap();
+        GrokSessionBuilder::create_at(&dir.join("session.sqlite"))
+    }
+
+    /// Create the database at an explicit path.
+    pub fn create_at(path: &Path) -> GrokSessionBuilder {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "pragma journal_mode=WAL; \
+             create table ItemTable(key text unique on conflict replace, value blob); \
+             create table cursorDiskKV(key text unique on conflict replace, value blob);",
+        )
+        .unwrap();
+        GrokSessionBuilder { path: path.to_path_buf(), conn }
+    }
+
+    pub fn blob(&self, id: &str, data: &[u8]) -> &Self {
+        self.conn
+            .execute(
+                "insert into cursorDiskKV(key, value) values (?, ?)",
+                rusqlite::params![format!("agentKv:blob:{id}"), data],
+            )
+            .unwrap();
+        self
+    }
+
+    pub fn item(&self, key: &str, v: &Value) -> &Self {
+        self.conn
+            .execute(
+                "insert into ItemTable(key, value) values (?, ?)",
+                rusqlite::params![key, v.to_string().as_bytes()],
+            )
+            .unwrap();
+        self
+    }
+
+    /// The `agentHost:sessionManifest` row.
+    pub fn manifest(&self, session_id: &str, latest_root: &str) -> &Self {
+        self.item(
+            "agentHost:sessionManifest",
+            &json!({
+                "manifestVersion": 1,
+                "sessionId": session_id,
+                "latestRootBlobIdHex": latest_root,
+                "origin": "host-native",
+                "createdAtMs": synthetic::CREATED_AT,
+            }),
+        )
+    }
+
+    pub fn finish(self) -> PathBuf {
+        self.path
+    }
+}
+
+/// Invented values of the synthetic Grok session.
+pub mod synthetic_grok {
+    pub const SESSION_ID: &str = "00000000-beef-4000-8000-00000000a1b2";
+    pub const TITLE: &str = "Synthetic gadget count";
+    pub const MODEL: &str = "synthetic-grok-1";
+    pub const MAX_TOKENS: u64 = 256_000;
+    pub const BREAKDOWN: [(&str, &str, u64); 3] = [
+        ("system_prompt", "System prompt", 900),
+        ("tools", "Tool definitions", 2100),
+        ("conversation", "Conversation", 300),
+    ];
+    pub const USED_TOKENS: u64 = 3300;
+}
+
+/// A complete synthetic Grok session under `grok_dir`: two messages, an
+/// older root without usage, and the latest root with [`synthetic_grok::BREAKDOWN`].
+/// Returns the database path.
+pub fn write_synthetic_grok_session(grok_dir: &Path) -> PathBuf {
+    use synthetic_grok::*;
+    let b = GrokSessionBuilder::create(grok_dir, SESSION_ID);
+    let ids = [synthetic::message_id(1), synthetic::message_id(2)];
+    b.blob(&hex(&ids[0]), json!({"role": "user", "content": "Count the gadgets."}).to_string().as_bytes());
+    b.blob(&hex(&synthetic::root_id(0, 0)), &root_blob(&ids[..1], 0, None, synthetic::CREATED_AT));
+    b.blob(&hex(&ids[1]), json!({"role": "assistant", "content": "There are 7 gadgets."}).to_string().as_bytes());
+    let details = Details { used: USED_TOKENS, max: MAX_TOKENS, categories: &BREAKDOWN };
+    let latest = hex(&synthetic::root_id(1, 0));
+    b.blob(&latest, &root_blob(&ids, 0, Some(&details), synthetic::CREATED_AT));
+    b.manifest(SESSION_ID, &latest);
+    b.item("agentHost:listingProjection", &json!({"title": TITLE, "updatedAtMs": 1}));
+    b.item("agentHost:turnModel", &json!({"modelId": MODEL, "parameters": []}));
+    b.finish()
+}
+
+// --------------------------------------------------------------------------
 // Synthetic fixture
 
 /// Invented ids and values of the synthetic store.

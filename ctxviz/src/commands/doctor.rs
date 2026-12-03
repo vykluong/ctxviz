@@ -787,7 +787,10 @@ pub fn report(path: &Path, args: &Args, out: &mut dyn Write) -> anyhow::Result<i
     let stamp = crate::store::last_write(path);
     writeln!(out, "wal size: {:?}", stamp.wal_size)?;
     // Cursor-specific diagnostics: they read the raw store (meta, blobs table).
-    let SessionStore::Cursor(store) = SessionStore::open(path)?;
+    let store = match SessionStore::open(path)? {
+        SessionStore::Cursor(store) => store,
+        SessionStore::Grok(store) => return report_grok(&store, out),
+    };
     let meta = store.meta()?;
     let mut keys: Vec<_> = meta.raw.keys().map(|k| show(k).into_owned()).collect();
     keys.sort();
@@ -865,6 +868,62 @@ pub fn report(path: &Path, args: &Args, out: &mut dyn Write) -> anyhow::Result<i
     writeln!(out, "\nroot field tree (number:wire_type, ×count, len, preview):")?;
     dump(out, &root, 1, args.depth, args.repeat)?;
     Ok(if problems > 0 { 1 } else { 0 })
+}
+
+/// Short diagnostics for a Grok `session.sqlite`: manifest, blob count, and
+/// the latest root's structure and token details.
+fn report_grok(store: &grok::GrokStore, out: &mut dyn Write) -> anyhow::Result<i32> {
+    let meta = store.meta()?;
+    writeln!(out, "source: grok")?;
+    writeln!(out, "sessionId: {}", show(meta.agent_id.as_deref().unwrap_or("-")))?;
+    writeln!(out, "title: {}", show(meta.name.as_deref().unwrap_or("-")))?;
+    writeln!(out, "model: {}", show(meta.last_used_model.as_deref().unwrap_or("-")))?;
+    let n: i64 = store.conn().query_row(
+        "select count(*) from cursorDiskKV where substr(key, 1, ?1) = ?2",
+        rusqlite::params![grok::BLOB_PREFIX.len() as i64, grok::BLOB_PREFIX],
+        |r| r.get(0),
+    )?;
+    writeln!(out, "blobs: {n} (max rowid {})", store.max_rowid()?)?;
+    let Some(root_id) = meta.latest_root_blob_id.as_deref().filter(|id| !id.is_empty()) else {
+        writeln!(out, "WARN: no session manifest or no latestRootBlobIdHex (new session?)")?;
+        return Ok(1);
+    };
+    writeln!(out, "latestRootBlobIdHex: {}", show(root_id))?;
+    let Some(root) = store.blob(root_id)? else {
+        writeln!(out, "WARN: latest root blob is missing from cursorDiskKV")?;
+        return Ok(1);
+    };
+    let is_root = schema::is_root(&root);
+    writeln!(
+        out,
+        "latest root: {} bytes, structural root test: {}",
+        root.len(),
+        if is_root { "pass" } else { "FAIL" }
+    )?;
+    let info = match breakdown::decode_root(&root) {
+        Ok(info) => info,
+        Err(e) => {
+            writeln!(out, "WARN: latest root does not decode: {}", show(&format!("{e:#}")))?;
+            return Ok(1);
+        }
+    };
+    writeln!(out, "message ids: {}, createdAt: {:?}", info.message_ids.len(), info.created_at)?;
+    match &info.details {
+        Some(td) => {
+            writeln!(
+                out,
+                "token details: used {} / max {}, {} categories",
+                td.used_tokens,
+                td.max_tokens,
+                td.categories.len()
+            )?;
+            Ok(if is_root { 0 } else { 1 })
+        }
+        None => {
+            writeln!(out, "WARN: latest root has no token details (field {})", schema::root::TOKEN_DETAILS)?;
+            Ok(1)
+        }
+    }
 }
 
 fn wt_name(wt: u8) -> &'static str {
