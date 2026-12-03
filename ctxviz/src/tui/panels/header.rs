@@ -40,13 +40,19 @@ fn title_spans(app: &App) -> Vec<Span<'static>> {
         push(sanitize_single_line(m).into_owned());
     }
     if let Some(tl) = &s.timeline {
-        push(format!("{} ckpts", tl.checkpoints.len()));
-        push(format!("{} compactions", tl.compactions().len()));
+        push(counted(tl.checkpoints.len(), "ckpt"));
+        push(counted(tl.compactions().len(), "compaction"));
     }
     parts
 }
 
-/// Row 1 text, e.g. `Test chat · claude-opus-5-5 · 12 ckpts · 1 compactions`.
+/// `1 ckpt`, `2 ckpts`: the count and the noun, plural unless one (as in
+/// the timeline title).
+fn counted(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
+/// Row 1 text, e.g. `Test chat · claude-opus-5-5 · 12 ckpts · 1 compaction`.
 pub fn title(app: &App) -> String {
     title_spans(app).iter().map(|s| s.content.as_ref()).collect()
 }
@@ -96,6 +102,14 @@ mod tests {
 
     fn line_text(l: &Line) -> String {
         l.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn counts_are_plural_unless_one() {
+        assert_eq!(counted(0, "compaction"), "0 compactions");
+        assert_eq!(counted(1, "compaction"), "1 compaction");
+        assert_eq!(counted(1, "ckpt"), "1 ckpt");
+        assert_eq!(counted(12, "ckpt"), "12 ckpts");
     }
 
     /// The header's row 0 shows exactly the status line's row 1 text.
