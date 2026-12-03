@@ -241,9 +241,130 @@ impl GrokSessionBuilder {
         self
     }
 
+    /// Write sidecar `name` beside the database, raw.
+    pub fn sidecar(&self, name: &str, data: &[u8]) -> &Self {
+        std::fs::write(self.path.with_file_name(name), data).unwrap();
+        self
+    }
+
+    /// Write `usage.json` like Grok's: session totals and one entry per turn.
+    pub fn usage_json(&self, turns: &[GrokTurn]) -> &Self {
+        self.sidecar("usage.json", grok_usage_json(turns).to_string().as_bytes())
+    }
+
+    /// Write `grok-compactions`: one turn id per line.
+    pub fn compactions(&self, ids: &[&str]) -> &Self {
+        let mut body = ids.join("\n");
+        body.push('\n');
+        self.sidecar("grok-compactions", body.as_bytes())
+    }
+
     pub fn finish(self) -> PathBuf {
         self.path
     }
+}
+
+/// One `usage.json` turn: number, id, `endedAt`, input and output tokens,
+/// and model calls. A compaction turn has zero tokens and calls.
+#[derive(Debug, Clone, Copy)]
+pub struct GrokTurn {
+    pub number: u64,
+    pub id: &'static str,
+    pub ended_at: &'static str,
+    pub input: u64,
+    pub output: u64,
+    pub calls: u64,
+}
+
+/// A `usage.json` value for `turns`, with Grok's field names.
+pub fn grok_usage_json(turns: &[GrokTurn]) -> Value {
+    let entries: Vec<Value> = turns
+        .iter()
+        .map(|t| {
+            json!({
+                "turnNumber": t.number,
+                "endedAt": t.ended_at,
+                "turnId": t.id,
+                "inputTokens": t.input,
+                "outputTokens": t.output,
+                "cachedReadTokens": 0,
+                "cacheCreationTokens": 0,
+                "reasoningTokens": 0,
+                "totalTokens": t.input + t.output,
+                "modelCalls": t.calls,
+                "turnCount": 1,
+            })
+        })
+        .collect();
+    json!({
+        "sessionId": synthetic_grok::SESSION_ID,
+        "updatedAt": turns.last().map_or("", |t| t.ended_at),
+        "session": {"turnCount": turns.len()},
+        "turns": entries,
+    })
+}
+
+/// Invented values of the synthetic multi-turn Grok session.
+pub mod synthetic_grok_turns {
+    use super::GrokTurn;
+    pub const SESSION_ID: &str = "00000000-beef-4000-8000-0000000071e5";
+    pub const COMPACTION_ID: &str = "00000000-c0c0-4000-8000-000000000003";
+    /// Four turns: one call, two calls, a compaction, one call. Given out of
+    /// order on purpose; turn numbers decide the order.
+    pub const TURNS: [GrokTurn; 4] = [
+        GrokTurn {
+            number: 2,
+            id: "00000000-c0c0-4000-8000-000000000002",
+            ended_at: "2025-01-02T03:04:20.250+00:00",
+            input: 3_100,
+            output: 40,
+            calls: 2,
+        },
+        GrokTurn {
+            number: 1,
+            id: "00000000-c0c0-4000-8000-000000000001",
+            ended_at: "2025-01-02T03:04:05.500+00:00",
+            input: 990,
+            output: 10,
+            calls: 1,
+        },
+        GrokTurn { number: 3, id: COMPACTION_ID, ended_at: "2025-01-02T03:05:00Z", input: 0, output: 0, calls: 0 },
+        GrokTurn {
+            number: 4,
+            id: "00000000-c0c0-4000-8000-000000000004",
+            ended_at: "2025-01-02T03:06:00Z",
+            input: 1_180,
+            output: 20,
+            calls: 1,
+        },
+    ];
+    /// `endedAt` of turns 1..=4 in milliseconds.
+    pub const ENDED_AT_MS: [u64; 4] = [1_735_787_045_500, 1_735_787_060_250, 1_735_787_100_000, 1_735_787_160_000];
+    /// Roots in write order: (message count, used tokens). Several roots per
+    /// model call, a message-count drop at the compaction.
+    pub const ROOTS: [(usize, u64); 9] =
+        [(2, 1000), (3, 1000), (4, 1500), (5, 1500), (6, 1800), (2, 1800), (3, 1800), (4, 1200), (5, 1200)];
+    /// The per-turn series: (turn, used tokens, compaction).
+    pub const SERIES: [(u64, u64, bool); 4] = [(1, 1000, false), (2, 1800, false), (3, 1800, true), (4, 1200, false)];
+    pub const MAX_TOKENS: u64 = 256_000;
+}
+
+/// A Grok session under `grok_dir` with the roots of
+/// [`synthetic_grok_turns::ROOTS`] and no sidecars. Returns the builder, so
+/// tests add the sidecars they need.
+pub fn grok_turns_session(grok_dir: &Path) -> GrokSessionBuilder {
+    use synthetic_grok_turns::*;
+    let b = GrokSessionBuilder::create(grok_dir, SESSION_ID);
+    let cats = [("system_prompt", "System prompt", 600)];
+    let mut latest = String::new();
+    for (i, (msgs, used)) in ROOTS.iter().enumerate() {
+        let ids: Vec<[u8; 32]> = (0..*msgs).map(|m| synthetic::message_id(m as u8 + 1)).collect();
+        let details = Details { used: *used, max: MAX_TOKENS, categories: &cats };
+        latest = hex(&synthetic::root_id(i as u8 + 1, 0));
+        b.blob(&latest, &root_blob(&ids, 0, Some(&details), synthetic::CREATED_AT));
+    }
+    b.manifest(SESSION_ID, &latest);
+    b
 }
 
 /// Write `v` as the `meta.json` beside the Grok session database `db`.

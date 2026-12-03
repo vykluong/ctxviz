@@ -173,9 +173,11 @@ fn hostile_snapshot(tree: Tree) -> Snapshot {
                     max_tokens: 200_000,
                     categories: vec![(hostile_id.clone(), 40_000 * i as u64), ("conversation".into(), 10_000)],
                     compaction: false,
+                    ..Default::default()
                 })
                 .collect(),
             last_notified_band: None,
+            derived: false,
         }),
         meta: MetaRow {
             name: Some(all()),

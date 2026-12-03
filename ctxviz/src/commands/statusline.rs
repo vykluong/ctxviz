@@ -21,8 +21,12 @@
 //! ignored), else Grok when the payload has `schema_version`, else Cursor. A
 //! Grok session never searches the Cursor chat dirs: [`grok_lookup`] opens
 //! `<grok home>/agent-host/sessions/<session_id>/session.sqlite` and reads
-//! the same fast path (manifest, latest root, token details). The Grok row
-//! has no trend yet (no timeline scan on a Grok tick).
+//! the same fast path (manifest, latest root, token details). The row 2
+//! trend reads the per-session timeline cache in the state dir for both
+//! sources: each tick scans only rows past the cached `last_rowid`, never the
+//! whole store; for Grok the cached roots are then grouped into turns with
+//! the session's `usage.json` and `grok-compactions` (two small capped
+//! reads, see [`Timeline::view`]).
 
 use crate::kitty::{self, Band};
 use crate::model::breakdown::TokenDetails;
@@ -118,9 +122,9 @@ pub fn detect_source(flag: Option<SourceKind>, env: Option<SourceKind>, p: &Stat
 pub enum Located {
     /// [`resolve_store`]'s result: the store and the cursor dir it is in.
     Cursor(Option<(PathBuf, PathBuf)>),
-    /// The resolved Grok home, the session database when it exists, and the
-    /// [`grok_lookup`] result.
-    Grok { grok_dir: Option<PathBuf>, store: Option<PathBuf>, lookup: Result<Lookup> },
+    /// The resolved Grok home, the session database when it exists, the
+    /// [`grok_lookup`] result, and the open store (for the trend).
+    Grok { grok_dir: Option<PathBuf>, store: Option<PathBuf>, lookup: Result<Lookup>, opened: Option<SessionStore> },
 }
 
 /// Locate the session for `kind`. Cursor uses `resolve_cursor` (the Cursor
@@ -137,13 +141,15 @@ pub fn locate(
         SourceKind::Grok => {
             let grok_dir = catch_unwind(AssertUnwindSafe(resolve_grok_dir)).ok().and_then(Result::ok);
             let sid = p.session_id.as_deref().filter(|s| text::valid_id(s));
-            let (store, lookup) = match (sid, grok_dir.as_deref()) {
-                (Some(sid), Some(dir)) => {
-                    catch_unwind(AssertUnwindSafe(|| grok_lookup(sid, dir))).unwrap_or((None, Ok(Lookup::Missing)))
-                }
-                _ => (None, Ok(Lookup::Missing)),
+            let (store, opened, lookup) = match (sid, grok_dir.as_deref()) {
+                (Some(sid), Some(dir)) => catch_unwind(AssertUnwindSafe(|| grok_lookup(sid, dir))).unwrap_or((
+                    None,
+                    None,
+                    Ok(Lookup::Missing),
+                )),
+                _ => (None, None, Ok(Lookup::Missing)),
             };
-            Located::Grok { grok_dir, store, lookup }
+            Located::Grok { grok_dir, store, lookup, opened }
         }
     }
 }
@@ -154,11 +160,17 @@ pub fn locate(
 /// `Undecodable` for a bad record; `Err` for transient errors (busy, not a
 /// Grok schema). Unlike Cursor, Grok has no "keep the previous row" exit:
 /// [`row_for`] degrades a Grok `Err` to the payload-only row (exit 0) and logs
-/// it to stderr, which Grok never paints.
-pub fn grok_lookup(session_id: &str, grok_dir: &Path) -> (Option<PathBuf>, Result<Lookup>) {
-    let Some(path) = grok::session_db_in(grok_dir, session_id) else { return (None, Ok(Lookup::Missing)) };
-    let looked_up = grok::GrokStore::open(&path).and_then(|s| lookup_in(&s));
-    (Some(path), looked_up)
+/// it to stderr, which Grok never paints. The store is returned when it
+/// opened, so the trend reuses the connection.
+pub fn grok_lookup(session_id: &str, grok_dir: &Path) -> (Option<PathBuf>, Option<SessionStore>, Result<Lookup>) {
+    let Some(path) = grok::session_db_in(grok_dir, session_id) else { return (None, None, Ok(Lookup::Missing)) };
+    match SessionStore::open_grok(&path) {
+        Ok(s) => {
+            let looked_up = lookup_in(&s);
+            (Some(path), Some(s), looked_up)
+        }
+        Err(e) => (Some(path), None, Err(e)),
+    }
 }
 
 /// True when `CTXVIZ_NO_GIT` is set to anything but empty, `0` or `false`.
@@ -274,7 +286,7 @@ pub fn run(args: Args) -> Result<i32> {
     let kind = detect_source(args.source.map(SourceKind::from), env_source, &payload);
 
     let mut store = None;
-    let mut store_path = None;
+    let store_path;
     let looked_up = match locate(kind, &payload, resolve_store, grok::try_grok_dir) {
         Located::Cursor(found) => {
             let (path, cursor_dir) = found.unzip();
@@ -292,8 +304,10 @@ pub fn run(args: Args) -> Result<i32> {
             store_path = path;
             looked_up
         }
-        Located::Grok { grok_dir, store, lookup } => {
-            record_session(&payload, SessionDirs::Grok { grok_dir, store: store.as_deref() });
+        Located::Grok { grok_dir, store: path, lookup, opened } => {
+            record_session(&payload, SessionDirs::Grok { grok_dir, store: path.as_deref() });
+            store = opened;
+            store_path = path;
             lookup
         }
     };
@@ -356,15 +370,17 @@ fn timeline_extras(store: &SessionStore, store_path: &Path, usage: &Usage) -> Re
         .and_then(|s| s.to_str())
         .context("store path has no agent id dir")?;
     let tl = Timeline::load_or_scan(store, agent_id)?;
+    // The shown series (Grok: one point per turn); `tl` stays the raw cache.
+    let view = tl.clone().view(store);
 
-    let start = tl.checkpoints.len().saturating_sub(sl::SPARK_LEN);
-    let window = &tl.checkpoints[start..];
+    let start = view.checkpoints.len().saturating_sub(sl::SPARK_LEN);
+    let window = &view.checkpoints[start..];
     let now_ms =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
     let trend = Trend {
         values: window.iter().map(|c| c.used_tokens).collect(),
         compaction: window.iter().map(|c| c.compaction).collect(),
-        delta: tl.last_delta(),
+        delta: view.last_delta(),
         // Root field 26 (createdAt) is milliseconds since the epoch.
         duration_secs: tl.store_created_at.filter(|c| *c > 0 && *c <= now_ms).map(|c| (now_ms - c) / 1000),
     };

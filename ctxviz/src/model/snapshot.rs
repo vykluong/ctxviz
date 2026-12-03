@@ -66,7 +66,7 @@ impl Snapshot {
             if opts.tree { tree::build_tree_in(session, &info.message_ids, &td.categories)? } else { Tree::default() };
         let timeline = if opts.timeline {
             let agent = meta.agent_id.clone().unwrap_or_default();
-            Some(Timeline::load_or_scan(session, &agent)?)
+            Some(Timeline::load_or_scan(session, &agent)?.view(session))
         } else {
             None
         };

@@ -155,19 +155,7 @@ pub struct SessionMeta {
 /// kept. An `updatedAtMs` more than a day in the future is dropped, so a
 /// bogus stamp cannot pin a session to the top of the ranking.
 pub fn read_session_meta(session_dir: &Path) -> Option<SessionMeta> {
-    use std::io::Read;
-    let path = session_dir.join(META_JSON);
-    // Checked before the open, so a FIFO cannot block it.
-    let md = std::fs::metadata(&path).ok()?;
-    if !md.is_file() || md.len() > MAX_META_JSON_BYTES {
-        return None;
-    }
-    let f = std::fs::File::open(&path).ok()?;
-    let mut buf = Vec::new();
-    f.take(MAX_META_JSON_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_META_JSON_BYTES {
-        return None;
-    }
+    let buf = read_sidecar(session_dir, META_JSON, MAX_META_JSON_BYTES)?;
     let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
     let updated_at_ms = v.get("updatedAtMs").and_then(|t| t.as_u64()).filter(|&t| t <= now_ms + 86_400_000);
@@ -183,6 +171,163 @@ pub fn read_session_meta(session_dir: &Path) -> Option<SessionMeta> {
         .take(MAX_WORKSPACE_PATHS)
         .collect();
     Some(SessionMeta { updated_at_ms, workspace_paths })
+}
+
+/// `<session dir>/<name>` when it is a regular file of at most `cap` bytes;
+/// `None` when missing, not a regular file, unreadable, or larger.
+fn read_sidecar(session_dir: &Path, name: &str, cap: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let path = session_dir.join(name);
+    // Checked before the open, so a FIFO cannot block it.
+    let md = std::fs::metadata(&path).ok()?;
+    if !md.is_file() || md.len() > cap {
+        return None;
+    }
+    let f = std::fs::File::open(&path).ok()?;
+    let mut buf = Vec::new();
+    f.take(cap + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= cap).then_some(buf)
+}
+
+/// File name of the per-turn usage sidecar.
+pub const USAGE_JSON: &str = "usage.json";
+/// File name of the sidecar listing compaction turn ids, one per line.
+pub const COMPACTIONS_FILE: &str = "grok-compactions";
+/// `usage.json` files larger than this are ignored (a real turn entry is
+/// under 1 KiB).
+pub const MAX_USAGE_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// `grok-compactions` files larger than this are ignored.
+pub const MAX_COMPACTIONS_BYTES: u64 = 256 * 1024;
+/// At most this many turns (the latest ones) and compaction ids are kept.
+pub const MAX_TURNS: usize = 10_000;
+
+/// One `usage.json` turn, as the timeline uses it. No text from the file is
+/// kept except a turn id that is [`text::valid_id`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageTurn {
+    /// `turnNumber`.
+    pub number: u64,
+    /// `turnId`, when it is a [`text::valid_id`].
+    pub id: Option<String>,
+    /// `endedAt` (RFC 3339) in milliseconds since the epoch.
+    pub ended_at_ms: Option<u64>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub model_calls: u64,
+}
+
+/// Read `<session dir>/usage.json` defensively: `None` when it is missing,
+/// not a regular file, larger than [`MAX_USAGE_JSON_BYTES`], not JSON, or has
+/// no `turns` array. Entries without a numeric `turnNumber` are skipped; the
+/// rest are sorted by it (a repeated number keeps the last entry), and only
+/// the last [`MAX_TURNS`] are kept. A field of the wrong type reads as absent
+/// (counts as 0).
+pub fn read_usage_turns(session_dir: &Path) -> Option<Vec<UsageTurn>> {
+    let buf = read_sidecar(session_dir, USAGE_JSON, MAX_USAGE_JSON_BYTES)?;
+    let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
+    let num = |t: &serde_json::Value, k: &str| t.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let mut turns: Vec<UsageTurn> = v
+        .get("turns")?
+        .as_array()?
+        .iter()
+        .filter_map(|t| {
+            Some(UsageTurn {
+                number: t.get("turnNumber")?.as_u64()?,
+                id: t.get("turnId").and_then(|i| i.as_str()).filter(|i| text::valid_id(i)).map(str::to_owned),
+                ended_at_ms: t.get("endedAt").and_then(|e| e.as_str()).and_then(parse_timestamp_ms),
+                input_tokens: num(t, "inputTokens"),
+                output_tokens: num(t, "outputTokens"),
+                model_calls: num(t, "modelCalls"),
+            })
+        })
+        .collect();
+    turns.sort_by_key(|t| t.number);
+    // Keep the last entry of a repeated number.
+    turns.reverse();
+    turns.dedup_by_key(|t| t.number);
+    turns.reverse();
+    let start = turns.len().saturating_sub(MAX_TURNS);
+    Some(turns.split_off(start))
+}
+
+/// Read `<session dir>/grok-compactions`: the turn ids of compactions, one
+/// per line. `None` when missing, not a regular file, or larger than
+/// [`MAX_COMPACTIONS_BYTES`]; lines that are not a [`text::valid_id`] are
+/// skipped, and at most [`MAX_TURNS`] ids are kept.
+pub fn read_compactions(session_dir: &Path) -> Option<std::collections::HashSet<String>> {
+    let buf = read_sidecar(session_dir, COMPACTIONS_FILE, MAX_COMPACTIONS_BYTES)?;
+    Some(
+        String::from_utf8_lossy(&buf)
+            .lines()
+            .map(str::trim)
+            .filter(|l| text::valid_id(l))
+            .take(MAX_TURNS)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Milliseconds since the epoch for an RFC 3339 timestamp such as
+/// `2026-12-03T03:13:32.585333+00:00` or `...Z`; `None` for anything else
+/// (including times before 1970).
+pub fn parse_timestamp_ms(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    if b.len() < 20 || b.len() > 40 {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = b.get(r)?;
+        part.iter().all(u8::is_ascii_digit).then(|| part.iter().fold(0i64, |n, d| n * 10 + i64::from(d - b'0')))
+    };
+    let sep = |i: usize, c: &[u8]| b.get(i).is_some_and(|x| c.contains(x));
+    if !(sep(4, b"-") && sep(7, b"-") && sep(10, b"Tt ") && sep(13, b":") && sep(16, b":")) {
+        return None;
+    }
+    let (y, mo, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let (h, mi, sec) = (digits(11..13)?, digits(14..16)?, digits(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    let mut i = 19;
+    let mut ms = 0i64;
+    if sep(i, b".") {
+        let start = i + 1;
+        i = start;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let frac = &b[start..i.min(start + 3)];
+        ms = frac.iter().fold(0i64, |n, d| n * 10 + i64::from(d - b'0')) * 10i64.pow(3 - frac.len() as u32);
+    }
+    let offset_min = match b.get(i..)? {
+        [b'Z' | b'z'] => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let (oh, om) = (digits(i + 1..i + 3)?, digits(i + 4..i + 6)?);
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let m = oh * 60 + om;
+            if *sign == b'-' {
+                -m
+            } else {
+                m
+            }
+        }
+        _ => return None,
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days * 86_400 + h * 3600 + mi * 60 + sec - offset_min * 60;
+    u64::try_from(secs * 1000 + ms).ok()
 }
 
 /// The `agentHost:sessionManifest` JSON. Unknown keys are ignored.
@@ -546,6 +691,28 @@ mod tests {
         std::fs::remove_file(dir.join(META_JSON)).unwrap();
         std::fs::create_dir(dir.join(META_JSON)).unwrap();
         assert_eq!(read_session_meta(dir), None);
+    }
+
+    #[test]
+    fn timestamps_parse_strictly() {
+        assert_eq!(parse_timestamp_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_timestamp_ms("2026-12-03T03:13:32.585333+00:00"), Some(1_796_267_612_585));
+        assert_eq!(parse_timestamp_ms("2026-12-02T19:13:32.585-08:00"), Some(1_796_267_612_585));
+        assert_eq!(parse_timestamp_ms("2000-02-29T12:00:00.5Z"), Some(951_825_600_500));
+        for bad in [
+            "",
+            "2026-12-03",
+            "2026-13-03T03:13:32Z",
+            "2026-12-03T24:00:00Z",
+            "2026-12-03T03:13:32",
+            "2026-12-03T03:13:32.Z",
+            "2026-12-03T03:13:32+0000",
+            "1969-12-31T23:59:59Z",
+            "2026-12-03T03:13:32Z\u{1b}[31m",
+            "2026-12-03T03:13:32.\u{663}Z",
+        ] {
+            assert_eq!(parse_timestamp_ms(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
