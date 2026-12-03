@@ -35,12 +35,22 @@ pub struct StoreArgs {
 }
 
 impl StoreArgs {
-    /// The session database to open: `--source`, else `CTXVIZ_SOURCE`, then
-    /// [`select_session`]. An invalid `CTXVIZ_SOURCE` is an error, except
-    /// with `--chat` and no `--source` flag: an explicit `--chat` wins over
-    /// the environment, so the bad value is ignored (the Kitty split launches
-    /// `tui --chat <store>` with the parent's environment).
+    /// [`StoreArgs::resolve_selected`], printing its warning (if any) on
+    /// stderr. For interactive commands only, never the status line.
     pub fn resolve(&self) -> anyhow::Result<PathBuf> {
+        let sel = self.resolve_selected()?;
+        if let Some(w) = &sel.warning {
+            eprintln!("ctxviz: warning: {w}");
+        }
+        Ok(sel.path)
+    }
+
+    /// The session database to open: `--source`, else `CTXVIZ_SOURCE`, then
+    /// [`select_session_noted`]. An invalid `CTXVIZ_SOURCE` is an error,
+    /// except with `--chat` and no `--source` flag: an explicit `--chat` wins
+    /// over the environment, so the bad value is ignored (the Kitty split
+    /// launches `tui --chat <store>` with the parent's environment).
+    pub fn resolve_selected(&self) -> anyhow::Result<Selected> {
         let cwd = match &self.cwd {
             Some(c) => c.clone(),
             None => std::env::current_dir()?,
@@ -49,7 +59,7 @@ impl StoreArgs {
             Err(_) if self.chat.is_some() && self.source.is_none() => None,
             r => r?,
         };
-        select_session(&Selection {
+        select_session_noted(&Selection {
             chat: self.chat.as_deref(),
             cwd: &cwd,
             latest: self.latest,
@@ -83,6 +93,15 @@ pub struct Selection<'a> {
     /// launches `tui --chat <store>` for whatever source `current.json`
     /// recorded).
     pub source_is_flag: bool,
+}
+
+/// What [`select_session_noted`] picked.
+#[derive(Debug)]
+pub struct Selected {
+    pub path: PathBuf,
+    /// Set when the Grok sessions dir scan stopped at [`MAX_SESSION_SCAN`],
+    /// so a newer session may have been missed.
+    pub warning: Option<String>,
 }
 
 /// A session database that selection may pick.
@@ -126,12 +145,33 @@ struct Candidate {
 /// Cursor lookup errors (no `HOME`, a bad `CURSOR_CONFIG_DIR`) are returned
 /// when Cursor was asked for or no Grok home exists; otherwise they are
 /// added to the "nothing found" error.
+///
+/// Only the first [`MAX_SESSION_SCAN`] entries of the Grok sessions dir are
+/// examined. Past that cap, the Grok session `current.json` records is
+/// checked directly (when it belongs to the workspace), a "nothing found"
+/// error says the scan stopped and suggests `--chat <id>`, and
+/// [`select_session_noted`] returns a warning with the session.
 pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
-    let grok_dir = grok::try_grok_dir();
+    select_session_noted(sel).map(|s| s.path)
+}
+
+/// [`select_session`], with a warning when the Grok scan hit its cap.
+pub fn select_session_noted(sel: &Selection<'_>) -> anyhow::Result<Selected> {
+    select_in(sel, grok::try_grok_dir(), crate::session::CurrentSession::read, MAX_SESSION_SCAN)
+}
+
+/// [`select_session_noted`] with the Grok home, the `current.json` reader,
+/// and the scan cap given, for tests.
+fn select_in(
+    sel: &Selection<'_>,
+    grok_dir: anyhow::Result<PathBuf>,
+    current: impl FnOnce() -> Option<crate::session::CurrentSession>,
+    cap: usize,
+) -> anyhow::Result<Selected> {
     let grok_home = grok_dir.as_ref().ok().filter(|d| d.is_dir()).cloned();
     let cursor_fatal = sel.source == Some(SourceKind::Cursor) || grok_home.is_none();
     if let Some(chat) = sel.chat {
-        return select_chat(sel, chat, &grok_dir, grok_home.is_none());
+        return select_chat(sel, chat, &grok_dir, grok_home.is_none()).map(|path| Selected { path, warning: None });
     }
     let allows = |k: SourceKind| sel.source.is_none_or(|s| s == k);
     let ws = (!sel.latest).then(|| Workspace::new(sel.cwd));
@@ -139,14 +179,28 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
     let mut found: Vec<Candidate> = Vec::new();
     let mut grok_total = 0;
     let mut nearby = Nearby::default();
+    let mut capped = false;
     if allows(SourceKind::Grok) {
         if let Some(home) = &grok_home {
-            let scan = grok_candidates(home, ws.as_ref());
+            let mut scan = grok_candidates_capped(home, ws.as_ref(), cap);
+            if scan.capped {
+                // The session the status line last saw may be past the cap.
+                if let Some(c) = current_grok_candidate(home, current(), ws.as_ref()) {
+                    if !scan.candidates.iter().any(|s| s.path == c.path) {
+                        scan.candidates.push(c);
+                    }
+                }
+            }
             found.extend(scan.candidates);
             grok_total = scan.total;
             nearby = scan.nearby;
+            capped = scan.capped;
         }
     }
+    let cap_msg = || {
+        let dir = grok_home.as_deref().map(grok::sessions_dir).unwrap_or_default();
+        format!("only the first {cap} entries of {} were examined", text::sanitize_single_line(&dir.to_string_lossy()))
+    };
     let mut cursor_msg = None;
     // `no_workspace_chats` already suggests --cwd and --latest.
     let mut cursor_suggests_latest = false;
@@ -177,7 +231,9 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
         }
     }
     if let Some(best) = found.into_iter().max_by_key(|c| (c.time, c.grok)) {
-        return Ok(best.path);
+        let warning = capped
+            .then(|| format!("{}, so a newer session may have been missed; pass --chat <id> to pick one", cap_msg()));
+        return Ok(Selected { path: best.path, warning });
     }
 
     // Nothing found. Grok is mentioned only when a Grok home exists or Grok
@@ -198,7 +254,8 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
             elide_middle(&text::sanitize_single_line(&dir.to_string_lossy()), MAX_HINT_PATH_CHARS)
         )
     });
-    let mut parts: Vec<String> = [grok_msg, nearby_msg, cursor_msg].into_iter().flatten().collect();
+    let capped_msg = capped.then(|| format!("{}; pass --chat <id> for a session past them", cap_msg()));
+    let mut parts: Vec<String> = [grok_msg, capped_msg, nearby_msg, cursor_msg].into_iter().flatten().collect();
     if ws.is_some() && grok_home.is_some() && allows(SourceKind::Grok) && !cursor_suggests_latest {
         parts.push("pass --latest for the newest session of any workspace".into());
     }
@@ -384,7 +441,8 @@ struct GrokScan {
 /// Most entries of the Grok sessions dir examined, so a huge or hostile dir
 /// stays cheap for selection and doctor. Entries come in directory order,
 /// not by time, so past the cap the newest session may be missed; no real
-/// Grok home comes near it, and `--chat` still opens any session.
+/// Grok home comes near it, `--chat` still opens any session, and selection
+/// says when the cap was hit (see [`select_session`]).
 pub(crate) const MAX_SESSION_SCAN: usize = 10_000;
 
 /// Grok sessions under `grok_dir` (only those of `ws` when given), how many
@@ -427,6 +485,25 @@ fn grok_candidates_capped(grok_dir: &Path, ws: Option<&Workspace>, cap: usize) -
     scan
 }
 
+/// The Grok session `cur` records, under `grok_dir`, when it exists and
+/// belongs to `ws` (any workspace without one). A direct lookup, no scan.
+fn current_grok_candidate(
+    grok_dir: &Path,
+    cur: Option<crate::session::CurrentSession>,
+    ws: Option<&Workspace>,
+) -> Option<Candidate> {
+    let cur = cur.filter(|c| c.source_kind() == Some(SourceKind::Grok))?;
+    let db = grok::session_db_in(grok_dir, &cur.session_id)?;
+    let meta = grok::read_session_meta(db.parent()?);
+    if let Some(ws) = ws {
+        let paths = meta.as_ref().map_or(&[][..], |m| &m.workspace_paths[..]);
+        if !paths.iter().any(|p| ws.is(p)) {
+            return None;
+        }
+    }
+    Some(Candidate { time: grok_rank_time(&db, meta.as_ref()), path: db, grok: true })
+}
+
 /// When a Grok session was last written: the latest of `updatedAtMs` from its
 /// `meta.json` and [`store::rank_time`] (the database mtime, and the `-wal`
 /// mtime only when the `-wal` is non-empty; never `-shm`). Grok may not bump
@@ -438,11 +515,6 @@ fn grok_rank_time(db: &Path, meta: Option<&grok::SessionMeta>) -> Option<SystemT
     let meta_time = meta.and_then(|m| m.updated_at_ms).map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
     let real = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
     meta_time.max(store::rank_time(&real))
-}
-
-/// The most recently written Grok session under `grok_dir`, of any workspace.
-pub fn newest_grok_session(grok_dir: &Path) -> Option<PathBuf> {
-    grok_candidates(grok_dir, None).candidates.into_iter().max_by_key(|c| c.time).map(|c| c.path)
 }
 
 /// Theme selection shared by statusline, tui, notify-test, snapshot, watch
@@ -506,5 +578,86 @@ mod tests {
         let some = grok_candidates_capped(&home, None, 3);
         assert_eq!((some.total, some.candidates.len(), some.capped), (3, 3, true));
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// A Grok home with sessions `s0..s{n}`, each recording `ws_of(i)` as its
+    /// workspace.
+    fn grok_home(name: &str, n: usize, ws_of: impl Fn(usize) -> PathBuf) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("ctxviz-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for i in 0..n {
+            let dir = grok::sessions_dir(&home).join(format!("s{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(grok::SESSION_DB), b"").unwrap();
+            let meta = serde_json::json!({ "workspacePaths": [ws_of(i)] });
+            std::fs::write(dir.join("meta.json"), meta.to_string()).unwrap();
+        }
+        home
+    }
+
+    fn grok_current(id: &str) -> Option<crate::session::CurrentSession> {
+        Some(crate::session::CurrentSession {
+            session_id: id.into(),
+            source: Some("grok".into()),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn selection_past_the_scan_cap_warns_or_says_so_in_the_error() {
+        let ws = std::env::temp_dir().join(format!("ctxviz-cap-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        let home = grok_home("select-cap", 5, |_| PathBuf::from("/elsewhere"));
+        let sel =
+            |latest| Selection { chat: None, cwd: &ws, latest, source: Some(SourceKind::Grok), source_is_flag: true };
+        let run = |latest, cap, cur: Option<&str>| {
+            select_in(&sel(latest), Ok(home.clone()), || cur.and_then(grok_current), cap)
+        };
+
+        // Under the cap: no warning, and the error does not mention it.
+        assert!(run(true, 5, None).unwrap().warning.is_none());
+        let err = format!("{:#}", run(false, 5, None).unwrap_err());
+        assert!(!err.contains("were examined"), "{err}");
+        // Capped and found: a session with a warning.
+        let got = run(true, 3, None).unwrap();
+        let w = got.warning.unwrap();
+        assert!(w.contains("only the first 3 entries of") && w.contains("--chat <id>"), "{w}");
+        // Capped and nothing found: the error says so and suggests --chat.
+        let err = format!("{:#}", run(false, 3, None).unwrap_err());
+        assert!(err.contains("only the first 3 entries of") && err.contains("pass --chat <id>"), "{err}");
+        // A `--chat` id is a direct lookup, never capped.
+        let chat = Selection { chat: Some("s4"), ..sel(false) };
+        let got = select_in(&chat, Ok(home.clone()), || None, 0).unwrap();
+        assert!(got.path.ends_with("s4/session.sqlite") && got.warning.is_none());
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+    }
+
+    #[test]
+    fn past_the_scan_cap_the_current_json_session_is_checked_directly() {
+        let ws = std::env::temp_dir().join(format!("ctxviz-cap-cur-ws-{}", std::process::id()));
+        std::fs::create_dir_all(&ws).unwrap();
+        // Only s3 belongs to the workspace; a cap of 0 examines no entry.
+        let home = grok_home("select-cap-cur", 5, |i| if i == 3 { ws.clone() } else { PathBuf::from("/elsewhere") });
+        let sel =
+            Selection { chat: None, cwd: &ws, latest: false, source: Some(SourceKind::Grok), source_is_flag: true };
+        let run = |cur: Option<&str>| select_in(&sel, Ok(home.clone()), || cur.and_then(grok_current), 0);
+        let got = run(Some("s3")).unwrap();
+        assert!(got.path.ends_with("s3/session.sqlite"), "{}", got.path.display());
+        assert!(got.warning.is_some());
+        // A recorded session of another workspace, a missing one, or none.
+        for cur in [Some("s1"), Some("gone"), None] {
+            let err = format!("{:#}", run(cur).unwrap_err());
+            assert!(err.contains("only the first 0 entries"), "{cur:?}: {err}");
+        }
+        // A recorded Cursor session is not looked up as Grok.
+        let cursor = || Some(crate::session::CurrentSession { session_id: "s3".into(), ..Default::default() });
+        assert!(select_in(&sel, Ok(home.clone()), cursor, 0).is_err());
+        // --latest: any workspace counts.
+        let latest = Selection { latest: true, ..sel };
+        let got = select_in(&latest, Ok(home.clone()), || grok_current("s1"), 0).unwrap();
+        assert!(got.path.ends_with("s1/session.sqlite"));
+        std::fs::remove_dir_all(&home).unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
     }
 }

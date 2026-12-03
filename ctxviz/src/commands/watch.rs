@@ -43,10 +43,16 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     let mut stamp = WriteStamp::default();
     let mut root: Option<String> = None;
     loop {
-        let p = args.store.resolve()?;
+        // Polled every interval: the selection warning is printed only with
+        // the "watching" line, not on every poll.
+        let sel = args.store.resolve_selected()?;
+        let p = sel.path;
         let new_path = path.as_ref() != Some(&p);
         if new_path {
             eprintln!("watching {}", crate::text::sanitize_single_line(&p.display().to_string()));
+            if let Some(w) = &sel.warning {
+                eprintln!("ctxviz: warning: {w}");
+            }
             root = None;
         }
         let st = store::last_write(&p);

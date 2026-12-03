@@ -41,7 +41,7 @@ Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is depreca
 - When the `usage.json` turns cannot be matched exactly to the roots (or `usage.json` is missing or incomplete), the Grok timeline falls back to one point per model call, with compactions inferred from drops in the message count.
 - When no Grok root carries token usage, the timeline is built from `usage.json` alone, and turns with more than one model call are estimates.
 - Opening a Grok store read-only can create empty `session.sqlite-wal` and `session.sqlite-shm` files next to it, as for Cursor stores.
-- Session selection and doctor examine at most the first 10,000 entries of the Grok sessions dir, in directory order; doctor says "first 10000 sessions examined" when that cap is hit.
+- Session selection and doctor examine at most the first 10,000 entries of the Grok sessions dir, in directory order; doctor says "first 10000 sessions examined" when that cap is hit. Past the cap, selection also checks the Grok session recorded in `current.json` directly, `snapshot`, `watch`, `tui`, and `doctor` print a warning on stderr with the session they pick, and a "nothing found" error says that only the first 10,000 entries were examined and suggests `--chat <id>`. The status line never selects by scan and prints nothing.
 
 ## [0.2.0-rc.1] - 2026-10-28
 
