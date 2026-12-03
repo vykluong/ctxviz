@@ -163,7 +163,7 @@ fn cursor_only_keeps_missing_grok_setup_info() {
     let g = grok_section(&text);
     assert!(g.contains("INFO: ") && g.contains("config.toml is missing, so no [ui.status_line]"), "{g}");
     assert!(g.contains("  [ui.status_line]\n  type = \"command\"\n"), "{g}");
-    assert!(g.contains(&format!("  command = \"{BIN} statusline\"")), "{g}");
+    assert!(g.contains(&format!("  command = \"{BIN} statusline\"\n  padding = 2\n")), "{g}");
 
     grok_config(&home, "[ui]\ntheme = \"auto\"\n");
     let (code, text) = doctor(&home, &[]);

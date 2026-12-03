@@ -662,6 +662,7 @@ fn grok_config_report(l: &mut Lines, s: &Setup, g: &GrokSetup, home: &Path) -> s
             l.line(&format!("  {sl}"))?;
             l.line("  type = \"command\"")?;
             l.line(&format!("  command = {}", toml_string(&format!("{exe} statusline"))))?;
+            l.line("  padding = 2")?;
             return Ok(());
         }
         GrokLine::NotATable => l.warn(&format!("{sl} in {p} is not a table"))?,
