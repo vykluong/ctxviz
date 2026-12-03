@@ -2,13 +2,13 @@
 name = "ctxviz"
 version = "0.2.0-rc.1"
 edition = "2021"
-description = "Live context visualizer for interactive Cursor CLI sessions"
+description = "Live context visualizer for interactive Grok Build sessions, with read support for the deprecated Cursor CLI"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/vykluong/ctxviz"
 homepage = "https://github.com/vykluong/ctxviz"
 readme = "README.md"
-keywords = ["cursor", "context", "tui", "kitty", "statusline"]
+keywords = ["grok", "context", "tui", "statusline", "cursor"]
 categories = ["command-line-utilities", "development-tools"]
 publish = false
 
