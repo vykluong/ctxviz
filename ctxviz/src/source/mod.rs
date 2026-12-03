@@ -13,7 +13,7 @@
 pub mod cursor;
 
 use crate::model::breakdown::{RootInfo, TokenDetails};
-use crate::store::{BlobRow, MetaRow, Store, WriteStamp};
+use crate::store::{MetaRow, Store, WriteStamp};
 use anyhow::Result;
 use std::path::Path;
 
@@ -116,6 +116,8 @@ pub struct SessionInfo {
 /// The session's latest state: its metadata and decoded latest root.
 #[derive(Debug, Clone, Default)]
 pub struct SessionHead {
+    /// Cursor's `meta` row. Non-Cursor backends fill only `agent_id`, `name`,
+    /// and `last_used_model`; every other field stays `None`.
     pub meta: MetaRow,
     pub root: RootInfo,
 }
@@ -129,6 +131,14 @@ impl SessionHead {
             created_at: self.root.created_at,
         }
     }
+}
+
+/// A checkpoint record, already decoded by the backend.
+#[derive(Debug, Clone)]
+pub struct CheckpointRoot {
+    /// Record id (the root blob id for Cursor).
+    pub id: String,
+    pub info: RootInfo,
 }
 
 /// Outcome of the fast token-details read (no tree, no timeline).
@@ -176,7 +186,13 @@ impl<'a> SessionRef<'a> {
         }
     }
 
-    /// Raw message by id, for the explorer tree.
+    /// Raw message by id, for the explorer tree. `Ok(None)` when absent.
+    ///
+    /// Contract: the bytes are a JSON object in Cursor's message shape,
+    /// `{"role": ..., "content": ...}` (content a string or a list of parts),
+    /// which [`crate::model::tree::build_tree_in`] parses. Non-Cursor backends
+    /// re-encode their messages into that shape. Bytes that are not valid JSON
+    /// are skipped by the tree, not treated as an error.
     pub fn message(self, id: &str) -> Result<Option<Vec<u8>>> {
         match self {
             SessionRef::Cursor(s) => s.blob(id),
@@ -184,7 +200,8 @@ impl<'a> SessionRef<'a> {
     }
 
     // ----------------------------------------------------------------------
-    // Checkpoint scanning for the timeline.
+    // Checkpoint scanning for the timeline. Positions are backend-defined,
+    // strictly increasing in write order, and start above 0 (Cursor: rowid).
 
     /// Id of the latest checkpoint (cheap change probe).
     pub fn latest_root_id(self) -> Result<Option<String>> {
@@ -193,24 +210,39 @@ impl<'a> SessionRef<'a> {
         }
     }
 
-    /// Raw checkpoint (root) data by id.
-    pub fn root_blob(self, id: &str) -> Result<Option<Vec<u8>>> {
+    /// Checkpoint `id`, decoded. `Ok(None)` when the record is missing or is
+    /// not a decodable checkpoint.
+    pub fn checkpoint_root(self, id: &str) -> Result<Option<RootInfo>> {
         match self {
-            SessionRef::Cursor(s) => s.blob(id),
+            SessionRef::Cursor(s) => cursor::checkpoint_root(s, id),
+        }
+    }
+
+    /// Session creation time recorded in checkpoint `id`, without a full
+    /// decode (cache validation probe). `Ok(None)` when missing or absent.
+    pub fn root_created_at(self, id: &str) -> Result<Option<u64>> {
+        match self {
+            SessionRef::Cursor(s) => cursor::root_created_at(s, id),
         }
     }
 
     /// Highest record position written so far.
-    pub fn max_rowid(self) -> Result<i64> {
+    pub fn max_pos(self) -> Result<i64> {
         match self {
             SessionRef::Cursor(s) => s.max_rowid(),
         }
     }
 
-    /// Stream records after `after_rowid` in write order.
-    pub fn for_each_row(self, after_rowid: i64, f: impl FnMut(BlobRow) -> Result<()>) -> Result<()> {
+    /// Visit every record with position > `after_pos` in write order. `f`
+    /// gets the position and, for checkpoint records that decode, the decoded
+    /// root; other records pass `None` so the caller can still advance.
+    pub fn for_each_checkpoint(
+        self,
+        after_pos: i64,
+        f: impl FnMut(i64, Option<CheckpointRoot>) -> Result<()>,
+    ) -> Result<()> {
         match self {
-            SessionRef::Cursor(s) => s.for_each_row(after_rowid, f),
+            SessionRef::Cursor(s) => cursor::for_each_checkpoint(s, after_pos, f),
         }
     }
 }

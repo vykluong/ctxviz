@@ -13,9 +13,9 @@
 //! to a hashed name instead (see [`cache_path`]). Deleting the file resets it.
 
 use crate::model::breakdown;
-use crate::source::SessionRef;
+use crate::source::{CheckpointRoot, SessionRef};
 use crate::store;
-use crate::{pb, schema, session, text};
+use crate::{session, text};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -81,30 +81,16 @@ fn store_path_string(session: SessionRef<'_>) -> String {
     store::abspath(session.path()).to_string_lossy().into_owned()
 }
 
-/// Cheap pre-filter before the structural root test: message blobs are JSON.
-fn maybe_root(data: &[u8]) -> bool {
-    !matches!(data.iter().find(|b| !b.is_ascii_whitespace()), None | Some(b'{') | Some(b'['))
-}
-
 /// The first roots of a chat carry a field 5 with zero usage (no server
 /// count yet); treat them like roots without token details.
 fn has_usage(td: &breakdown::TokenDetails) -> bool {
     td.used_tokens > 0
 }
 
-/// Twin key of a root blob, if it is a root with token details.
-fn root_key(data: &[u8]) -> Option<(usize, u64)> {
-    if !maybe_root(data) || !schema::is_root(data) {
-        return None;
-    }
-    let info = breakdown::decode_root(data).ok()?;
-    let td = info.details.filter(has_usage)?;
+/// Twin key of a decoded root, if it has token details with usage.
+fn root_key(info: &breakdown::RootInfo) -> Option<(usize, u64)> {
+    let td = info.details.as_ref().filter(|td| has_usage(td))?;
     Some((info.message_ids.len(), td.used_tokens))
-}
-
-/// Field 26 of a root blob.
-fn created_at(data: &[u8]) -> Option<u64> {
-    pb::find_first(data, schema::root::CREATED_AT).ok()??.as_u64()
 }
 
 impl Timeline {
@@ -173,14 +159,14 @@ impl Timeline {
         if self.version != CACHE_VERSION || self.store_path.as_deref() != Some(&store_path_string(store)) {
             return Ok(false);
         }
-        if self.last_rowid > store.max_rowid()? {
+        if self.last_rowid > store.max_pos()? {
             return Ok(false);
         }
         let latest = match store.latest_root_id()? {
-            Some(id) => store.root_blob(&id)?,
+            Some(id) => store.root_created_at(&id)?,
             None => None,
         };
-        Ok(match latest.as_deref().and_then(created_at) {
+        Ok(match latest {
             Some(c) => self.store_created_at == Some(c),
             // No latest root yet: nothing to contradict the cache.
             None => true,
@@ -195,8 +181,8 @@ impl Timeline {
         if self.checkpoints.iter().any(|c| c.root_id == id) {
             return Ok(true);
         }
-        let Some(data) = store.root_blob(&id)? else { return Ok(true) };
-        Ok(match root_key(&data) {
+        let Some(info) = store.checkpoint_root(&id)? else { return Ok(true) };
+        Ok(match root_key(&info) {
             Some(key) => self.checkpoints.iter().any(|c| c.key() == key),
             None => true,
         })
@@ -207,20 +193,19 @@ impl Timeline {
         let store = store.into();
         let mut seen: HashSet<(usize, u64)> = self.checkpoints.iter().map(Checkpoint::key).collect();
         let before = self.checkpoints.len();
-        store.for_each_row(self.last_rowid, |row| {
-            self.last_rowid = self.last_rowid.max(row.rowid);
-            self.push_row(row, &mut seen);
+        store.for_each_checkpoint(self.last_rowid, |pos, root| {
+            self.last_rowid = self.last_rowid.max(pos);
+            if let Some(root) = root {
+                self.push_root(pos, root, &mut seen);
+            }
             Ok(())
         })?;
         Ok(self.checkpoints.len() - before)
     }
 
-    /// Append `row` as a checkpoint if it is a new root with usage.
-    fn push_row(&mut self, row: store::BlobRow, seen: &mut HashSet<(usize, u64)>) {
-        if !maybe_root(&row.data) || !schema::is_root(&row.data) {
-            return;
-        }
-        let Ok(info) = breakdown::decode_root(&row.data) else { return };
+    /// Append `root` (at `pos`) as a checkpoint if it is new and has usage.
+    fn push_root(&mut self, pos: i64, root: CheckpointRoot, seen: &mut HashSet<(usize, u64)>) {
+        let CheckpointRoot { id, info } = root;
         if self.store_created_at.is_none() {
             self.store_created_at = info.created_at;
         }
@@ -231,8 +216,8 @@ impl Timeline {
         }
         let categories: Vec<(String, u64)> = td.categories.into_iter().map(|c| (c.id, c.estimated_tokens)).collect();
         let mut cp = Checkpoint {
-            rowid: row.rowid,
-            root_id: row.id,
+            rowid: pos,
+            root_id: id,
             message_count: key.0,
             used_tokens: td.used_tokens,
             max_tokens: td.max_tokens,
