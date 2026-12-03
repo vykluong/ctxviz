@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-02
+
 ### Changed
 
 - The Context Explorer files a Grok compaction summary under Summarized conversation, as "Compaction summary", matching Grok's own breakdown; it used to show under Conversation. Grok marks the summary by a text prefix, not a tag, so a message is moved only in a Grok session whose breakdown reports summary tokens, and only when it is a `user` message before the first user query whose content is a plain string starting with exactly `[Previous conversation summary]: `. This changes the tree in `snapshot --json` for such sessions (the node's `parentId`, `categoryId`, and `label`). Cursor chats are unchanged. `docs/grok-store-format.md` lists what was observed and what is unverified.
@@ -103,7 +105,8 @@ Initial public release.
 - State is written only under `~/.cursor/ctxviz` (or `$CTXVIZ_STATE_DIR`, which moves every state file), with directories 0700 and files 0600. Stdin payload, theme file, and state file reads are capped. Caveat: opening a WAL-mode store still makes SQLite create `store.db-wal` and `store.db-shm` next to it.
 - No network access and no telemetry.
 
-[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/vykluong/ctxviz/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/vykluong/ctxviz/compare/v0.2.0-rc.1...v0.3.0
 [0.2.0-rc.1]: https://github.com/vykluong/ctxviz/compare/v0.1.0...v0.2.0-rc.1
 [0.1.0]: https://github.com/vykluong/ctxviz/releases/tag/v0.1.0
