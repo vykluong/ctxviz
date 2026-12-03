@@ -50,7 +50,7 @@ fn write_grok_current(state: &Path) {
 fn assert_grok_message(out: &Output) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("Grok session view is not available yet"), "{stderr}");
+    assert!(stderr.contains("Grok session grok-session-1 has no session.sqlite"), "{stderr}");
     assert!(!stderr.contains("no store path"), "{stderr}");
 }
 
@@ -62,7 +62,7 @@ fn open_on_grok_session_gives_source_aware_message() {
     let out = run_open(&root.0.join("home"), &[("CTXVIZ_STATE_DIR", &state)]);
     assert_grok_message(&out);
     let log = std::fs::read_to_string(state.join("open.log")).unwrap();
-    assert!(log.contains("Grok session view is not available yet"), "{log}");
+    assert!(log.contains("Grok session grok-session-1 has no session.sqlite"), "{log}");
 }
 
 #[test]

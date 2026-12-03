@@ -101,15 +101,20 @@ fn session_store(cur: &CurrentSession) -> Result<PathBuf, String> {
     use crate::source::SourceKind;
     match cur.source_kind() {
         Some(SourceKind::Cursor) => cur.store.clone().ok_or_else(|| "current session has no store path".to_string()),
-        // SEAM(grok reader): the status line records no store for a Grok
-        // session yet. Once the Grok reader exists and the status line writes
-        // the Grok store path to `current.json`, this arm returns it (and
-        // `kitty::launch_split` launches `ctxviz tui --chat <grok store>`).
-        Some(SourceKind::Grok) => cur.store.clone().ok_or_else(|| {
-            "current session is a Grok session; the Grok session view is not available yet \
-             (ctxviz open supports Cursor sessions only for now)"
-                .to_string()
-        }),
+        // Older status lines recorded no store for a Grok session: look the
+        // session id up under the recorded (else resolved) Grok home.
+        Some(SourceKind::Grok) => cur.store.clone().map_or_else(
+            || {
+                let dir = cur.grok_dir.clone().or_else(|| crate::source::grok::try_grok_dir().ok());
+                dir.and_then(|d| crate::source::grok::session_db_in(&d, &cur.session_id)).ok_or_else(|| {
+                    format!(
+                        "current Grok session {} has no session.sqlite in the Grok home; run ctxviz doctor",
+                        crate::text::sanitize_single_line(&cur.session_id)
+                    )
+                })
+            },
+            Ok,
+        ),
         None => Err(format!(
             "current session has unknown source {:?}; run ctxviz doctor",
             crate::text::sanitize_single_line(cur.source.as_deref().unwrap_or_default())
@@ -255,9 +260,9 @@ mod tests {
 
         let grok = CurrentSession { source: Some("grok".into()), grok_dir: Some("/h/.grok".into()), ..no_store };
         let err = session_store(&grok).unwrap_err();
-        assert!(err.contains("Grok session view is not available yet"), "{err}");
+        assert!(err.contains("Grok session abc has no session.sqlite"), "{err}");
         assert!(!err.contains("store path"), "{err}");
-        // SEAM(grok reader): a recorded Grok store path is passed through.
+        // A recorded Grok store path is passed through.
         let with_store = CurrentSession { store: Some("/h/.grok/s".into()), ..grok.clone() };
         assert_eq!(session_store(&with_store).unwrap(), PathBuf::from("/h/.grok/s"));
 

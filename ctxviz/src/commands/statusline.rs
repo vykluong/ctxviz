@@ -19,8 +19,10 @@
 //!
 //! Source: `--source`, else `CTXVIZ_SOURCE` (an invalid value is logged and
 //! ignored), else Grok when the payload has `schema_version`, else Cursor. A
-//! Grok session never searches the Cursor chat dirs; until the Grok reader
-//! exists ([`grok_lookup`]) its row is payload-only.
+//! Grok session never searches the Cursor chat dirs: [`grok_lookup`] opens
+//! `<grok home>/agent-host/sessions/<session_id>/session.sqlite` and reads
+//! the same fast path (manifest, latest root, token details). The Grok row
+//! has no trend yet (no timeline scan on a Grok tick).
 
 use crate::kitty::{self, Band};
 use crate::model::breakdown::TokenDetails;
@@ -116,8 +118,9 @@ pub fn detect_source(flag: Option<SourceKind>, env: Option<SourceKind>, p: &Stat
 pub enum Located {
     /// [`resolve_store`]'s result: the store and the cursor dir it is in.
     Cursor(Option<(PathBuf, PathBuf)>),
-    /// The resolved Grok home and the [`grok_lookup`] result.
-    Grok { grok_dir: Option<PathBuf>, lookup: Result<Lookup> },
+    /// The resolved Grok home, the session database when it exists, and the
+    /// [`grok_lookup`] result.
+    Grok { grok_dir: Option<PathBuf>, store: Option<PathBuf>, lookup: Result<Lookup> },
 }
 
 /// Locate the session for `kind`. Cursor uses `resolve_cursor` (the Cursor
@@ -134,28 +137,28 @@ pub fn locate(
         SourceKind::Grok => {
             let grok_dir = catch_unwind(AssertUnwindSafe(resolve_grok_dir)).ok().and_then(Result::ok);
             let sid = p.session_id.as_deref().filter(|s| text::valid_id(s));
-            let lookup = match (sid, grok_dir.as_deref()) {
+            let (store, lookup) = match (sid, grok_dir.as_deref()) {
                 (Some(sid), Some(dir)) => {
-                    catch_unwind(AssertUnwindSafe(|| grok_lookup(sid, dir))).unwrap_or(Ok(Lookup::Missing))
+                    catch_unwind(AssertUnwindSafe(|| grok_lookup(sid, dir))).unwrap_or((None, Ok(Lookup::Missing)))
                 }
-                _ => Ok(Lookup::Missing),
+                _ => (None, Ok(Lookup::Missing)),
             };
-            Located::Grok { grok_dir, lookup }
+            Located::Grok { grok_dir, store, lookup }
         }
     }
 }
 
-/// SEAM(grok reader): the Grok session lookup. There is no Grok store reader
-/// yet, so this always reports "no store" and the row is payload-only. When
-/// the reader lands, look `session_id` (already [`text::valid_id`]) up under
-/// `grok_dir` here: `Missing` for no session, no breakdown yet, or a missing
-/// or non-directory `grok_dir`; `Undecodable` for a bad record; `Err` for
-/// transient errors. Unlike Cursor, Grok has no "keep the previous row" exit:
+/// The Grok session lookup: `session_id` (already [`text::valid_id`]) under
+/// `grok_dir`, and the session database when it exists. `Missing` for no
+/// session, no breakdown yet, or a missing or non-directory `grok_dir`;
+/// `Undecodable` for a bad record; `Err` for transient errors (busy, not a
+/// Grok schema). Unlike Cursor, Grok has no "keep the previous row" exit:
 /// [`row_for`] degrades a Grok `Err` to the payload-only row (exit 0) and logs
 /// it to stderr, which Grok never paints.
-pub fn grok_lookup(session_id: &str, grok_dir: &Path) -> Result<Lookup> {
-    let _ = (session_id, grok_dir);
-    Ok(Lookup::Missing)
+pub fn grok_lookup(session_id: &str, grok_dir: &Path) -> (Option<PathBuf>, Result<Lookup>) {
+    let Some(path) = grok::session_db_in(grok_dir, session_id) else { return (None, Ok(Lookup::Missing)) };
+    let looked_up = grok::GrokStore::open(&path).and_then(|s| lookup_in(&s));
+    (Some(path), looked_up)
 }
 
 /// True when `CTXVIZ_NO_GIT` is set to anything but empty, `0` or `false`.
@@ -289,8 +292,8 @@ pub fn run(args: Args) -> Result<i32> {
             store_path = path;
             looked_up
         }
-        Located::Grok { grok_dir, lookup } => {
-            record_session(&payload, SessionDirs::Grok { grok_dir });
+        Located::Grok { grok_dir, store, lookup } => {
+            record_session(&payload, SessionDirs::Grok { grok_dir, store: store.as_deref() });
             lookup
         }
     };
@@ -408,17 +411,18 @@ fn record_session(p: &StatusPayload, located: SessionDirs<'_>) {
 /// What [`record_session`] records about where the session lives.
 pub enum SessionDirs<'a> {
     Cursor { store: Option<&'a Path>, cursor_dir: Option<PathBuf> },
-    Grok { grok_dir: Option<PathBuf> },
+    Grok { grok_dir: Option<PathBuf>, store: Option<&'a Path> },
 }
 
 /// The [`CurrentSession`] to record; `None` without a session id. A Grok
-/// session records `source: "grok"` and the resolved Grok home; a Cursor one
+/// session records `source: "grok"`, the resolved Grok home and its
+/// `session.sqlite` when found; a Cursor one
 /// leaves both unset, so its file is byte-identical to older versions.
 fn current_session(p: &StatusPayload, located: SessionDirs<'_>) -> Option<CurrentSession> {
     let session_id = p.session_id.clone()?;
     let (store, cursor_dir, source, grok_dir) = match located {
         SessionDirs::Cursor { store, cursor_dir } => (store, cursor_dir, None, None),
-        SessionDirs::Grok { grok_dir } => (None, None, Some(SourceKind::Grok.as_str().to_string()), grok_dir),
+        SessionDirs::Grok { grok_dir, store } => (store, None, Some(SourceKind::Grok.as_str().to_string()), grok_dir),
     };
     Some(CurrentSession {
         session_id,
@@ -604,7 +608,7 @@ mod tests {
         let p = grok_payload("0198c0de-0000-7000-8000-000000000001");
         let kind = detect_source(None, None, &p);
         match locate(kind, &p, resolve_cursor, home) {
-            Located::Grok { grok_dir, lookup } => {
+            Located::Grok { grok_dir, lookup, .. } => {
                 assert_eq!(grok_dir.as_deref(), Some(Path::new("/nonexistent/ctxviz-grok-home")));
                 assert!(matches!(lookup, Ok(Lookup::Missing)));
             }
@@ -655,14 +659,16 @@ mod tests {
         assert!(!json.contains("\"source\"") && !json.contains("grok_dir"), "{json}");
 
         let g = grok_payload("g1");
-        let cur = current_session(&g, SessionDirs::Grok { grok_dir: Some(PathBuf::from("/nonexistent/g")) }).unwrap();
+        let cur =
+            current_session(&g, SessionDirs::Grok { grok_dir: Some(PathBuf::from("/nonexistent/g")), store: None })
+                .unwrap();
         assert_eq!((cur.source.as_deref(), cur.grok_dir.as_deref()), (Some("grok"), Some(Path::new("/nonexistent/g"))));
         assert_eq!((cur.store.as_deref(), cur.cursor_dir.as_deref()), (None, None));
         assert_eq!(cur.source_kind(), Some(SourceKind::Grok));
         // Unresolved Grok home: still marked Grok.
-        let cur = current_session(&g, SessionDirs::Grok { grok_dir: None }).unwrap();
+        let cur = current_session(&g, SessionDirs::Grok { grok_dir: None, store: None }).unwrap();
         assert_eq!((cur.source.as_deref(), cur.grok_dir), (Some("grok"), None));
-        assert!(current_session(&StatusPayload::default(), SessionDirs::Grok { grok_dir: None }).is_none());
+        assert!(current_session(&StatusPayload::default(), SessionDirs::Grok { grok_dir: None, store: None }).is_none());
     }
 
     #[test]
