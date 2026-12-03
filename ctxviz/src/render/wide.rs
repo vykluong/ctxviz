@@ -156,7 +156,7 @@ fn row2(p: &StatusPayload, u: &Usage, width: usize, no_git: bool) -> Vec<Span> {
     path.push(Span::colored(leaf, PATH_LEAF_CLR).bold());
 
     let mut git: Vec<Span> = Vec::new();
-    if let Some(branch) = (!no_git).then(|| sl::git_branch(Path::new(&dir))).flatten() {
+    if let Some(branch) = (!no_git).then(|| sl::branch_for(p, Path::new(&dir))).flatten() {
         git.push(Span::new(SEP, None));
         git.push(Span::colored("git:", TXT_DIM));
         git.push(Span::colored(branch, BRANCH_CLR).bold());

@@ -97,8 +97,10 @@ fn lenient<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> R
     Ok(serde_json::from_value(v).ok())
 }
 
-/// Status line stdin payload (Cursor CLI 2026.10: see `544.index.js`). Only the
-/// fields ctxviz reads; everything else is ignored.
+/// Status line stdin payload (Cursor CLI 2026.10: see `544.index.js`; Grok
+/// Build: `docs/user-guide/25-status-line.md`). Only the fields ctxviz reads;
+/// everything else is ignored. Every field is optional and lenient, so a
+/// Cursor payload parses the same whether or not the Grok fields exist.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct StatusPayload {
     #[serde(default, deserialize_with = "lenient")]
@@ -114,6 +116,50 @@ pub struct StatusPayload {
     /// Terminal columns minus 4.
     #[serde(default, deserialize_with = "lenient")]
     pub render_width_chars: Option<usize>,
+    /// Grok: path to the session's `updates.jsonl` (absent on the daemon route).
+    #[serde(default, deserialize_with = "lenient")]
+    pub transcript_path: Option<String>,
+    /// Grok: payload shape revision.
+    #[serde(default, deserialize_with = "lenient")]
+    pub schema_version: Option<u64>,
+    /// Grok: release, for display.
+    #[serde(default, deserialize_with = "lenient")]
+    pub version: Option<String>,
+    /// Grok: the session's tab name.
+    #[serde(default, deserialize_with = "lenient")]
+    pub session_name: Option<String>,
+    /// Grok: reasoning effort, when the model supports it.
+    #[serde(default, deserialize_with = "lenient")]
+    pub effort: Option<Effort>,
+    /// Grok: session cost.
+    #[serde(default, deserialize_with = "lenient")]
+    pub cost: Option<Cost>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Effort {
+    #[serde(default, deserialize_with = "lenient")]
+    pub level: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Cost {
+    /// Absent means unknown, not zero.
+    #[serde(default, deserialize_with = "lenient")]
+    pub total_cost_usd: Option<f64>,
+}
+
+/// Grok: cumulative token counts for the session (not the live window).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionUsage {
+    #[serde(default, deserialize_with = "lenient")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub cache_read_input_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -122,6 +168,12 @@ pub struct Workspace {
     pub current_dir: Option<String>,
     #[serde(default, deserialize_with = "lenient")]
     pub project_dir: Option<String>,
+    /// Grok: repository root, absent outside one.
+    #[serde(default, deserialize_with = "lenient")]
+    pub repo_root: Option<String>,
+    /// Grok: checked-out branch, absent on a detached HEAD.
+    #[serde(default, deserialize_with = "lenient")]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -147,6 +199,14 @@ pub struct ContextWindow {
     pub context_window_size: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
     pub total_input_tokens: Option<u64>,
+    /// Grok: tokens in the window right now (input only; falls after a compaction).
+    #[serde(default, deserialize_with = "lenient")]
+    pub context_tokens: Option<u64>,
+    /// Grok: where the session auto-compacts, in percent.
+    #[serde(default, deserialize_with = "lenient")]
+    pub auto_compact_threshold_percent: Option<f64>,
+    #[serde(default, deserialize_with = "lenient")]
+    pub session_usage: Option<SessionUsage>,
 }
 
 impl StatusPayload {
@@ -166,6 +226,25 @@ impl StatusPayload {
     pub fn model_name(&self) -> Option<&str> {
         let m = self.model.as_ref()?;
         m.display_name.as_deref().or(m.id.as_deref()).filter(|s| !s.is_empty())
+    }
+
+    /// True when the payload carries a Grok-only field (`schema_version` or
+    /// `transcript_path`). Cursor sends neither.
+    pub fn looks_like_grok(&self) -> bool {
+        self.schema_version.is_some() || self.transcript_path.as_deref().is_some_and(|s| !s.is_empty())
+    }
+
+    /// `workspace.branch` from the payload, sanitized and cut to
+    /// [`BRANCH_MAX_CHARS`]; None when absent or blank.
+    pub fn payload_branch(&self) -> Option<String> {
+        let b = self.workspace.as_ref()?.branch.as_deref()?.trim();
+        let name: String = sanitize_single_line(b).chars().take(BRANCH_MAX_CHARS).collect();
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Reasoning effort from `effort.level`; None when absent or blank.
+    pub fn effort_level(&self) -> Option<&str> {
+        self.effort.as_ref()?.level.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
     fn cw(&self) -> ContextWindow {
@@ -415,6 +494,12 @@ fn pointer_gitdir(cur: &Path, dotgit: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Branch for row 2: the payload's `workspace.branch` when present, else
+/// [`git_branch`] on `dir`.
+pub(crate) fn branch_for(p: &StatusPayload, dir: &Path) -> Option<String> {
+    p.payload_branch().or_else(|| git_branch(dir))
+}
+
 /// Branch for the repo containing `dir`: reads `.git/HEAD` directly, follows a
 /// `gitdir:` pointer file (worktrees, submodules) when it stays inside the
 /// workspace (see [`pointer_gitdir`]), walks up to the nearest repo. Detached
@@ -638,8 +723,15 @@ pub struct Usage {
 impl Usage {
     pub fn from_payload(p: &StatusPayload) -> Usage {
         let cw = p.cw();
-        let percent = cw.used_percentage.or(cw.remaining_percentage.map(|r| 100.0 - r));
         let max = cw.context_window_size.filter(|m| *m > 0);
+        // Grok sends the live token count, exact where the percentage is rounded.
+        if let (Some(used), Some(m)) = (cw.context_tokens, max) {
+            if used <= m {
+                let percent = Some(used as f64 * 100.0 / m as f64);
+                return Usage { used: Some(used), max, percent, categories: Vec::new() };
+            }
+        }
+        let percent = cw.used_percentage.or(cw.remaining_percentage.map(|r| 100.0 - r));
         let used = match (percent, max) {
             (Some(pct), Some(m)) => Some((pct.clamp(0.0, 100.0) / 100.0 * m as f64).round() as u64),
             _ => None,
@@ -883,10 +975,13 @@ fn context_row_fit(
 }
 
 /// The bold model name and the `‹param›` badge (empty without a summary).
+/// Without a param summary the badge shows `effort.level` (Grok); without a
+/// model name the fallback is "Grok" for a Grok payload, else "Cursor".
 pub(crate) fn model_badge(p: &StatusPayload) -> (Vec<Span>, Vec<Span>) {
-    let summary = p.model.as_ref().and_then(|m| m.param_summary.clone()).filter(|s| !s.trim().is_empty());
-    let mut name = p.model_name().unwrap_or("Cursor").to_string();
-    if let Some(s) = &summary {
+    let param = p.model.as_ref().and_then(|m| m.param_summary.clone()).filter(|s| !s.trim().is_empty());
+    let fallback = if p.looks_like_grok() { "Grok" } else { "Cursor" };
+    let mut name = p.model_name().unwrap_or(fallback).to_string();
+    if let Some(s) = &param {
         // displayName often already ends with the summary ("Claude Opus 5.5 300K Medium").
         if let Some(stripped) = name.strip_suffix(s.as_str()) {
             if !stripped.trim().is_empty() {
@@ -895,6 +990,7 @@ pub(crate) fn model_badge(p: &StatusPayload) -> (Vec<Span>, Vec<Span>) {
         }
     }
     let name = vec![Span::colored(name, MODEL_CLR).bold()];
+    let summary = param.or_else(|| p.effort_level().map(str::to_string));
     let badge: Vec<Span> = match summary {
         Some(s) => vec![Span::colored("‹", TXT_DIM), Span::colored(s, Role::Text), Span::colored("›", TXT_DIM)],
         None => Vec::new(),
@@ -925,7 +1021,7 @@ fn row2(p: &StatusPayload, trend: &[Span], width: usize, no_git: bool) -> Vec<Sp
         path.push(Span::colored(base, PATH_BASE_CLR));
     }
     path.push(Span::colored(leaf, PATH_LEAF_CLR).bold());
-    let git: Vec<Span> = match (!no_git).then(|| git_branch(Path::new(&dir))).flatten() {
+    let git: Vec<Span> = match (!no_git).then(|| branch_for(p, Path::new(&dir))).flatten() {
         Some(branch) => {
             vec![Span::new(SEP, None), Span::colored("git:", TXT_DIM), Span::colored(branch, BRANCH_CLR).bold()]
         }
@@ -1550,5 +1646,141 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every field of the documented Grok status line payload.
+    const GROK_FULL: &str = r#"{
+        "cwd": "/nonexistent/ctxviz-grok/app", "session_id": "0198c0de-0000-7000-8000-000000000001",
+        "session_name": "refactor", "prompt_id": "6b7c1a0e-0000-4000-8000-000000000002",
+        "transcript_path": "/Users/u/.grok/sessions/x/0198c0de/updates.jsonl",
+        "model": {"id": "grok-4.5", "display_name": "Grok 4.5"},
+        "workspace": {"current_dir": "/nonexistent/ctxviz-grok/app", "repo_root": "/nonexistent/ctxviz-grok",
+                      "branch": "feat/grok", "git_worktree": "wt",
+                      "repo": {"host": "github.com", "owner": "o", "name": "n"}},
+        "schema_version": 1, "version": "0.9.1",
+        "cost": {"total_duration_ms": 61000, "total_cost_usd": 0.42, "total_api_duration_ms": 30000},
+        "context_window": {"context_window_size": 256000, "context_tokens": 51234,
+                           "session_input_tokens": 900000, "session_output_tokens": 12000,
+                           "used_percentage": 20, "remaining_percentage": 80,
+                           "session_usage": {"input_tokens": 100000, "output_tokens": 12000,
+                                             "cache_creation_input_tokens": 50000, "cache_read_input_tokens": 750000},
+                           "auto_compact_threshold_percent": 85},
+        "effort": {"level": "high"}, "turn": {"started_at_ms": 1764633600000},
+        "worktree": {"name": "wt", "path": "/p", "branch": "feat/grok", "main_worktree_root": "/m"},
+        "trigger": "state"
+    }"#;
+
+    fn no_git_opts() -> [RenderOpts; 4] {
+        all_layouts().map(|o| RenderOpts { no_git: true, ..o })
+    }
+
+    #[test]
+    fn grok_full_payload_parses_and_renders() {
+        let p = StatusPayload::parse(GROK_FULL).unwrap();
+        assert!(p.looks_like_grok());
+        assert_eq!(p.schema_version, Some(1));
+        assert_eq!(p.version.as_deref(), Some("0.9.1"));
+        assert_eq!(p.session_name.as_deref(), Some("refactor"));
+        assert_eq!(p.effort_level(), Some("high"));
+        assert_eq!(p.cost.as_ref().and_then(|c| c.total_cost_usd), Some(0.42));
+        let ws = p.workspace.as_ref().unwrap();
+        assert_eq!(ws.repo_root.as_deref(), Some("/nonexistent/ctxviz-grok"));
+        assert_eq!(p.payload_branch().as_deref(), Some("feat/grok"));
+        let cw = p.cw();
+        assert_eq!(cw.context_tokens, Some(51234));
+        assert_eq!(cw.auto_compact_threshold_percent, Some(85.0));
+        let su = cw.session_usage.unwrap();
+        assert_eq!(
+            (su.input_tokens, su.output_tokens, su.cache_creation_input_tokens, su.cache_read_input_tokens),
+            (Some(100_000), Some(12_000), Some(50_000), Some(750_000))
+        );
+
+        let t = Theme::plain();
+        for opts in all_layouts() {
+            let out = strip_ansi(&render_themed(&p, None, &Trend::default(), &t, opts));
+            assert!(out.contains("Grok 4.5"), "{opts:?}: {out}");
+            assert!(out.contains("high"), "{opts:?}: {out}");
+            assert!(out.contains("~51.2K/256K"), "{opts:?}: {out}");
+            if opts.rows == Rows::Two {
+                assert!(out.contains("git:feat/grok"), "{opts:?}: {out}");
+            }
+        }
+        for opts in no_git_opts() {
+            let out = strip_ansi(&render_themed(&p, None, &Trend::default(), &t, opts));
+            assert!(!out.contains("git:"), "{opts:?}: {out}");
+        }
+        // Without a model, the badge falls back to "Grok".
+        let mut bare = p.clone();
+        bare.model = None;
+        assert_eq!(text(&model_badge(&bare).0), "Grok");
+        assert_eq!(text(&model_badge(&bare).1), "‹high›");
+    }
+
+    #[test]
+    fn grok_wrong_typed_fields_are_ignored() {
+        let p = StatusPayload::parse(
+            r#"{"session_id":"s","schema_version":"one","transcript_path":7,"version":1,"session_name":[],
+                "model":{"display_name":"Grok 4.5"},"effort":{"level":3},"cost":{"total_cost_usd":"0.4"},
+                "workspace":{"current_dir":"/tmp","repo_root":false,"branch":{"x":1}},
+                "context_window":{"context_window_size":256000,"context_tokens":"many","used_percentage":10,
+                                  "auto_compact_threshold_percent":"85","session_usage":"lots"}}"#,
+        )
+        .unwrap();
+        assert!(!p.looks_like_grok());
+        assert!(p.version.is_none() && p.session_name.is_none() && p.effort_level().is_none());
+        assert!(p.cost.as_ref().unwrap().total_cost_usd.is_none());
+        assert!(p.payload_branch().is_none());
+        let cw = p.cw();
+        assert!(cw.context_tokens.is_none() && cw.auto_compact_threshold_percent.is_none());
+        assert!(cw.session_usage.is_none());
+        // Falls back to the percentage math.
+        let u = Usage::from_payload(&p);
+        assert_eq!((u.used, u.max, u.percent), (Some(25_600), Some(256_000), Some(10.0)));
+        // A wrong-typed object field drops only that object.
+        let q = StatusPayload::parse(r#"{"effort":"high","cost":1,"workspace":"x","schema_version":2}"#).unwrap();
+        assert!(q.looks_like_grok() && q.effort.is_none() && q.cost.is_none() && q.workspace.is_none());
+    }
+
+    #[test]
+    fn context_tokens_preferred_over_percentage() {
+        let parse = |cw: &str| StatusPayload::parse(&format!(r#"{{"context_window":{cw}}}"#)).unwrap();
+        let u = Usage::from_payload(&parse(
+            r#"{"context_window_size":200000,"context_tokens":30000,"used_percentage":99}"#,
+        ));
+        assert_eq!((u.used, u.max, u.percent), (Some(30_000), Some(200_000), Some(15.0)));
+        // No window size, a zero window or tokens past the window: percentage math.
+        let u = Usage::from_payload(&parse(r#"{"context_tokens":30000,"used_percentage":40}"#));
+        assert_eq!((u.used, u.max, u.percent), (None, None, Some(40.0)));
+        let u = Usage::from_payload(&parse(r#"{"context_window_size":0,"context_tokens":30000,"used_percentage":40}"#));
+        assert_eq!((u.used, u.max, u.percent), (None, None, Some(40.0)));
+        let u =
+            Usage::from_payload(&parse(r#"{"context_window_size":1000,"context_tokens":5000,"used_percentage":40}"#));
+        assert_eq!((u.used, u.max, u.percent), (Some(400), Some(1000), Some(40.0)));
+        // Zero tokens is an empty context, not unknown.
+        let u = Usage::from_payload(&parse(r#"{"context_window_size":1000,"context_tokens":0,"used_percentage":40}"#));
+        assert_eq!((u.used, u.percent), (Some(0), Some(0.0)));
+    }
+
+    /// A Cursor payload has none of the Grok fields and renders exactly as it
+    /// did before they existed.
+    #[test]
+    fn cursor_payload_renders_unchanged() {
+        for w in [40, 80, 120] {
+            let p = payload(w);
+            assert!(!p.looks_like_grok());
+            assert!(p.transcript_path.is_none() && p.schema_version.is_none() && p.effort.is_none());
+            assert!(p.cost.is_none() && p.version.is_none() && p.session_name.is_none());
+            assert!(p.payload_branch().is_none() && p.cw().context_tokens.is_none());
+        }
+        let p = payload(160);
+        let one = RenderOpts { rows: Rows::One, layout: Layout::Classic, no_git: true, ..RenderOpts::default() };
+        assert_eq!(
+            strip_ansi(&render_themed(&p, None, &Trend::default(), &Theme::plain(), one)),
+            format!("{} 5% ● ~15K/300K  Claude Opus 5.5 ‹300K Medium›", "█".repeat(2) + &"░".repeat(38))
+        );
+        // No model and no Grok marker: still "Cursor", no badge.
+        let bare = StatusPayload::parse(r#"{"session_id":"x"}"#).unwrap();
+        let (name, badge) = model_badge(&bare);
+        assert_eq!((text(&name).as_str(), badge.is_empty()), ("Cursor", true));
     }
 }
