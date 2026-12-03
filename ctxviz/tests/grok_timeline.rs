@@ -586,6 +586,57 @@ fn a_grok_only_home_keeps_state_in_the_grok_home() {
 }
 
 #[test]
+fn a_grok_status_line_with_xdg_mirrors_current_json() {
+    // The status line's environment has an XDG_CONFIG_HOME with a cursor dir,
+    // so its state dir is under it. A reader without the variable cannot know
+    // that dir, so current.json is also written where that reader looks.
+    let root = TempDir::new("grok-tl-xdg-mirror");
+    let home = root.join("home");
+    let b = grok_turns_session(&home.join(".grok"));
+    b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
+    b.finish();
+    let xdg = root.join("xdg");
+    std::fs::create_dir_all(xdg.join("cursor")).unwrap();
+    let out = run_with(&root, &[("XDG_CONFIG_HOME", &xdg)], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let state = xdg.join("cursor/ctxviz");
+    let mirror = home.join(".grok/ctxviz");
+    let written = std::fs::read(state.join("current.json")).unwrap();
+    assert_eq!(std::fs::read(mirror.join("current.json")).unwrap(), written);
+    // Only current.json is mirrored, with the usual modes; ~/.cursor is not created.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&mirror), mode(&mirror.join("current.json"))), (0o700, 0o600));
+    assert_eq!(std::fs::read_dir(&mirror).unwrap().count(), 1);
+    assert!(state.join(format!("{}.json", st::SESSION_ID)).is_file());
+    assert!(!home.join(".cursor").exists(), "created ~/.cursor");
+
+    // A reader without XDG_CONFIG_HOME (a Kitty-launched `open`) finds the
+    // session; so does one that has it.
+    for envs in [&[][..], &[("XDG_CONFIG_HOME", xdg.as_path())][..]] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ctxviz"));
+        cmd.arg("open").env("HOME", &home).env("KITTY_LISTEN_ON", "unix:/nonexistent/ctxviz-test.sock");
+        for k in DIR_VARS {
+            cmd.env_remove(k);
+        }
+        cmd.env_remove("KITTY_WINDOW_ID").envs(envs.iter().copied());
+        let out = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // Past current.json: the failure is the fake Kitty socket.
+        assert!(!stderr.contains("no current session"), "{stderr}");
+        assert!(stderr.contains("kitten") || stderr.contains("Kitty") || stderr.contains("kitty"), "{stderr}");
+    }
+
+    // With ~/.cursor on disk the mirror goes there instead.
+    std::fs::create_dir_all(home.join(".cursor")).unwrap();
+    std::fs::remove_dir_all(&mirror).unwrap();
+    let out = run_with(&root, &[("XDG_CONFIG_HOME", &xdg)], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(home.join(".cursor/ctxviz/current.json").is_file());
+    assert!(!mirror.exists());
+}
+
+#[test]
 fn a_read_only_state_dir_skips_the_trend() {
     use std::os::unix::fs::PermissionsExt;
     let root = TempDir::new("grok-tl-read-only");

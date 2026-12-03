@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- The status line and the readers of `current.json` (`ctxviz open`, an unpinned `ctxviz tui`) no longer disagree when `XDG_CONFIG_HOME` is set for only one of them. Readers take the freshest valid `current.json` of every candidate state dir: the resolved one, `ctxviz/` in each candidate Cursor dir, and `<grok home>/ctxviz`. A Grok status line whose state dir is `$XDG_CONFIG_HOME/cursor/ctxviz` also writes `current.json` to the dir it would use without that variable (`~/.cursor/ctxviz` when `~/.cursor` exists, else `<grok home>/ctxviz`), since a reader without the variable cannot know the XDG dir. State files stay where they were, a Cursor session's `current.json` is still written once, and `CTXVIZ_STATE_DIR` remains an absolute override: with it set, only that dir is read or written.
+- `ctxviz doctor` reports when more than one candidate state dir holds a `current.json`, names the one that is used, and no longer suggests `export CTXVIZ_CURSOR_DIR=...` for a newer `current.json` of a Grok session in another candidate dir.
+
 ## [0.3.0] - 2026-12-02
 
 Grok Build is now the primary target. The Cursor CLI (`cursor-agent`) is deprecated: its sessions are still read, but it gets no new work.

@@ -237,7 +237,7 @@ Keys:
 
 The explorer stays between 24 columns and 80% of the width. The width you set with `[` and `]` is remembered in `tui.json` in the [state dir](#files-ctxviz-writes) for the next run, and `--split` overrides it.
 
-Without `--chat`, `--cwd`, or `--latest` the TUI follows the session in `current.json`, which the status line writes, and switches when the status line moves to another session. When that session is gone it picks the newest session of the same workspace, never one of another project. Before the status line has run at all, it shows the most recently written session anywhere. With `--source` (or `CTXVIZ_SOURCE`) it follows only sessions of that source: when `current.json` records a session of the other source, it shows the newest session of the given source in the recorded workspace, and it does not switch to sessions of the other source. An invalid `CTXVIZ_SOURCE` is an error (with `--chat` it is ignored). Any of the three flags pins the session instead.
+Without `--chat`, `--cwd`, or `--latest` the TUI follows the session in `current.json`, which the status line writes, and switches when the status line moves to another session. It reads the freshest `current.json` of every candidate state dir (see [Where ctxviz looks](#where-ctxviz-looks)), so it follows the status line even when the two run with different environments. When that session is gone it picks the newest session of the same workspace, never one of another project. Before the status line has run at all, it shows the most recently written session anywhere. With `--source` (or `CTXVIZ_SOURCE`) it follows only sessions of that source: when `current.json` records a session of the other source, it shows the newest session of the given source in the recorded workspace, and it does not switch to sessions of the other source. An invalid `CTXVIZ_SOURCE` is an error (with `--chat` it is ignored). Any of the three flags pins the session instead.
 
 ### 4. Kitty: one key to open the explorer next to the agent
 
@@ -257,7 +257,7 @@ ctxviz open            # opens the TUI in a split next to the agent, keeps the a
 ctxviz open --focus    # same, but focus the split if it is already open
 ```
 
-`ctxviz open` finds the agent window and the session store from `current.json` in the [state dir](#files-ctxviz-writes), which the status line writes on every update. So the status line must be configured first, and the agent must have rendered at least once. It passes its resolved state dir (and Cursor dir) to the split as `CTXVIZ_STATE_DIR` and `CTXVIZ_CURSOR_DIR`, and `CTXVIZ_GROK_DIR` when the Grok home was set explicitly with `CTXVIZ_GROK_DIR` or `GROK_HOME` (all with `kitten @ launch --env`), so the TUI reads the same dirs as the `ctxviz open` that started it.
+`ctxviz open` finds the agent window and the session store from `current.json` in the [state dir](#files-ctxviz-writes), which the status line writes on every update. So the status line must be configured first, and the agent must have rendered at least once. Like the TUI, it takes the freshest `current.json` of the candidate state dirs, so a shortcut that Kitty starts without your shell's `XDG_CONFIG_HOME` still finds the session. It passes its resolved state dir (and Cursor dir) to the split as `CTXVIZ_STATE_DIR` and `CTXVIZ_CURSOR_DIR`, and `CTXVIZ_GROK_DIR` when the Grok home was set explicitly with `CTXVIZ_GROK_DIR` or `GROK_HOME` (all with `kitten @ launch --env`), so the TUI reads the same dirs as the `ctxviz open` that started it.
 
 For a keyboard shortcut, add to `kitty.conf`, replacing the path with the output of `command -v ctxviz`:
 
@@ -313,7 +313,7 @@ It prints the version, the Cursor CLI checks (see [Doctor's Cursor checks](#doct
 - **Grok home.** The resolved dir and the variable that chose it, as `grok home: <path> (from $GROK_HOME)`, or an `INFO:` when it does not exist yet.
 - **Status line wiring.** `<grok home>/config.toml` (capped at 1 MiB): when it is missing or has no `[ui.status_line]`, doctor prints the section to add. `OK:` when the command runs this binary with `statusline`. An `INFO:` when `type` is `"disabled"` (also when it is missing), `"off"`, `"none"`, `"hidden"`, or `"builtin"`, since Grok then runs no command; when doctor cannot resolve the program without a shell (for example a program word with a variable, escape, or other shell syntax in it, or a `~user` path); when the command runs something other than a ctxviz binary, such as a wrapper script; or when this binary's own path is unknown. A `WARN:` when the file is not a regular file, unreadable, or not valid TOML, the section is not a table, `type` is not a string or is any other value, the command is empty, its program is not found, it runs another ctxviz binary, or it runs this binary without `statusline`. When the section exists, doctor adds the reminder that Grok reads it only at startup.
 - **Sessions.** The Grok `sessions` dir with its project and session counts and the age of the newest write.
-- **`current.json` source.** Whether the status line last ran for Grok or Cursor. A `WARN:` when it recorded a different Grok home than the one your shell resolves, with the `export CTXVIZ_GROK_DIR=...` that fixes it.
+- **`current.json` source.** Whether the status line last ran for Grok or Cursor, from the `current.json` that `open` and the TUI use (see [Doctor's Cursor checks](#doctors-cursor-checks)). A `WARN:` when it recorded a different Grok home than the one your shell resolves, with the `export CTXVIZ_GROK_DIR=...` that fixes it.
 
 When only Grok is set up (its status line runs this binary and the Cursor dir is the `~/.cursor` default), a missing Cursor setup is reported as `INFO:`, not `WARN:`.
 
@@ -363,6 +363,14 @@ The state dir (see [Files ctxviz writes](#files-ctxviz-writes)) is:
 
 Step 2 counts a Cursor dir chosen by `CTXVIZ_CURSOR_DIR` or `CURSOR_CONFIG_DIR` even when that dir does not exist, so with `CURSOR_CONFIG_DIR` set, state goes to `$CURSOR_CONFIG_DIR/ctxviz`, which ctxviz creates even when no Cursor CLI is installed. `XDG_CONFIG_HOME` (common on Linux) is not a Cursor setting: `$XDG_CONFIG_HOME/cursor/ctxviz` is used only when `$XDG_CONFIG_HOME/cursor` exists. So on a machine without a Cursor dir and without those two variables, state goes to `<grok home>/ctxviz`; on a machine whose Cursor config dir exists (`~/.cursor`, or `$XDG_CONFIG_HOME/cursor` when that variable is set), it stays in `<cursor dir>/ctxviz`. Set `CTXVIZ_STATE_DIR` to put it elsewhere; `ctxviz doctor` prints the state dir it uses.
 
+Because step 2 depends on `XDG_CONFIG_HOME`, the status line (which runs in the agent's environment), your shell, and a `ctxviz open` started by Kitty can resolve different state dirs when only some of them have that variable. ctxviz handles this for `current.json`, the one file they share:
+
+- **Readers look in every candidate state dir.** `ctxviz open`, an unpinned `ctxviz tui`, and the other commands that read `current.json` check the resolved state dir, then `ctxviz/` in every candidate Cursor dir (`$CTXVIZ_CURSOR_DIR`, `$CURSOR_CONFIG_DIR`, `$XDG_CONFIG_HOME/cursor`, `~/.cursor`), then `<grok home>/ctxviz`. They use the valid file with the newest `ts`; a tie goes to the resolved state dir, and a `ts` more than 5 seconds in the future ranks last. Every file gets the same checks as before (1 MiB cap, valid session id).
+- **A Grok status line under `$XDG_CONFIG_HOME/cursor` writes a second copy.** A reader without `XDG_CONFIG_HOME` cannot know that dir. So when the status line's state dir is `$XDG_CONFIG_HOME/cursor/ctxviz`, a Grok session's `current.json` is also written to the state dir the same environment would use without the variable: `~/.cursor/ctxviz` when `~/.cursor` exists, else `<grok home>/ctxviz`. Only `current.json` is copied, with the same modes; a Cursor session is written once, as before.
+- **`CTXVIZ_STATE_DIR` turns both off.** With it set, that dir is the only one read or written.
+
+Everything else (`tui.json`, `open.log`, the timeline caches, pager files) stays in the resolved state dir of the process that writes it. `ctxviz doctor` says which `current.json` is used when more than one candidate dir holds one.
+
 ## What differs for Grok
 
 - **Timeline.** Grok writes a new root for every model call, with no turn id. ctxviz groups the roots into one checkpoint per turn, with the turn number and end time from `usage.json`, only when the turns match the roots exactly (each turn's input plus output tokens equal the sum of its calls' sizes). When they cannot be matched exactly, or `usage.json` is missing or incomplete, the timeline falls back to one point per model call. When no root carries token usage at all, the points come from `usage.json` alone and are estimates for turns with more than one call.
@@ -372,11 +380,11 @@ Step 2 counts a Cursor dir chosen by `CTXVIZ_CURSOR_DIR` or `CURSOR_CONFIG_DIR` 
 
 ## Files ctxviz writes
 
-Every file ctxviz writes lives in its [state dir](#where-ctxviz-looks):
+Every file ctxviz writes lives in its [state dir](#where-ctxviz-looks), except the second copy of `current.json` noted below:
 
 | Path in the state dir | Purpose |
 | --- | --- |
-| `current.json` | session the status line last saw: session id, store path, cwd, Kitty window id, model, the version of the ctxviz that wrote it (`ctxviz_version`), and either the source and Grok home (`source`, `grok_dir`) for a Grok session or the cursor dir the store was found in (`cursor_dir`) for a Cursor one. Rewritten on every status line update with an atomic rename, without fsync |
+| `current.json` | session the status line last saw: session id, store path, cwd, Kitty window id, model, the version of the ctxviz that wrote it (`ctxviz_version`), and either the source and Grok home (`source`, `grok_dir`) for a Grok session or the cursor dir the store was found in (`cursor_dir`) for a Cursor one. Rewritten on every status line update with an atomic rename, without fsync. A Grok session can get a second copy in another candidate state dir (see [Where ctxviz looks](#where-ctxviz-looks)) |
 | `tui.json` | TUI layout remembered across runs: explorer width set with `[` and `]` |
 | `open.log` | one line per failed `ctxviz open` (background launches have no window for stderr), rotated to `open.log.1` past 256 KiB |
 | `<session id>.json` | timeline cache: checkpoints, last scanned rowid, last notified band (an id that fails the [id rules](#choosing-which-session-to-read) gets a hashed `invalid-<md5>.json` name instead). A cache larger than 1 MiB is not read back: for a Grok session the status line rebuilds a smaller one in its place, and for a Cursor chat it rescans on every update |
@@ -392,7 +400,7 @@ Outside the state dir, the only files that appear because of ctxviz are SQLite's
 - **`CTXVIZ_GROK_DIR`**: the Grok home ctxviz uses, ahead of `GROK_HOME`. Set it when the agent runs with a different home than your shell.
 - **`GROK_HOME`**: where Grok keeps its config and sessions (see [Where ctxviz looks](#where-ctxviz-looks)).
 - **`CTXVIZ_SOURCE`**: `cursor` or `grok`. Limits session selection to that source and forces the status line's source, like `--source`.
-- **`CTXVIZ_STATE_DIR`**: when set and non-empty, moves the whole state dir, so every file above goes there instead.
+- **`CTXVIZ_STATE_DIR`**: when set and non-empty, moves the whole state dir, so every file above goes there instead. It is then the only dir `current.json` is read from or written to.
 - **`CTXVIZ_NO_GIT`**: any value other than empty, `0`, or `false` (any case) acts like `--no-git` on the status line.
 - **`CTXVIZ_THEME`**: the default theme (see [Themes](#themes)).
 - **`CTXVIZ_CURSOR_DIR`**, **`CURSOR_CONFIG_DIR`**, **`XDG_CONFIG_HOME`**: the Cursor CLI config dir (see [Cursor CLI (deprecated)](#cursor-cli-deprecated)). They move the Cursor chats ctxviz reads and the default state dir (`XDG_CONFIG_HOME` only when `$XDG_CONFIG_HOME/cursor` exists).
@@ -507,9 +515,9 @@ Before the Grok section, doctor checks, in order:
 - **Version and environment.** The ctxviz version and commit, and `CTXVIZ_CURSOR_DIR`, `CURSOR_CONFIG_DIR`, `XDG_CONFIG_HOME`, and `CTXVIZ_STATE_DIR` as doctor sees them (`-` when unset).
 - **Dirs.** The resolved cursor dir and the variable that chose it, as `cursor dir: <path> (from $CURSOR_CONFIG_DIR)`, and the state dir.
 - **Status line wiring.** `<cursor dir>/cli-config.json`: a `WARN:` when the file is missing, when it has no `statusLine` block (the line prints the block to add), when `statusLine.type` is not `"command"`, or when the command does not point at this ctxviz binary (both paths are printed).
-- **Other candidate dirs.** Each is listed as `other cursor dir: <path> (from <variable>)`. A `WARN:` when the status line is configured in another candidate dir's `cli-config.json` but not in the resolved one, or when another candidate dir has a `current.json` newer than the resolved dir's (or the resolved dir has none). That can mean the agent runs under the other dir, so the line suggests `export CTXVIZ_CURSOR_DIR=<other>`. It can also mean the other file is stale, for example left by the desktop app; then starting `cursor-agent` once under the resolved dir supersedes it.
+- **Other candidate dirs.** Each is listed as `other cursor dir: <path> (from <variable>)`. A `WARN:` when the status line is configured in another candidate dir's `cli-config.json` but not in the resolved one, or when another candidate dir has a `current.json` for a Cursor session that is newer than the resolved dir's (or the resolved dir has none). That can mean the agent runs under the other dir, so the line suggests `export CTXVIZ_CURSOR_DIR=<other>`. It can also mean the other file is stale, for example left by the desktop app; then starting `cursor-agent` once under the resolved dir supersedes it.
 - **Chats.** The number of projects and stores under `<cursor dir>/chats` and the age of the newest store. When there is no store yet, an `INFO:` line explains that no chat has a checkpoint yet.
-- **`current.json`.** The session id, its age, and whether its store exists, or an `INFO:` when the state dir has no `current.json` yet. A `WARN:` when the `cursor_dir` it records differs from the resolved dir, or when the `ctxviz_version` it records differs from this binary, each with the suggested fix.
+- **`current.json`.** The session id, its age, and whether its store exists, for the file that `open` and an unpinned `tui` use: the freshest valid one of the candidate state dirs. When more than one candidate dir holds a valid `current.json`, an `INFO:` line gives the count and the path of the one used, followed by one line per file with its session id and age; when only another candidate dir has one, an `INFO:` line names it. An `INFO:` when no candidate has a `current.json` yet, and a `WARN:` when the one in the resolved state dir is unreadable or invalid. A `WARN:` when the `cursor_dir` it records differs from the resolved dir, or when the `ctxviz_version` it records differs from this binary, each with the suggested fix.
 - **Stale temp files** in the state dir, as `INFO:` (`ctxviz tui` removes them when it starts).
 - **Kitty.** `OK:` inside Kitty, `INFO:` otherwise (`ctxviz open` needs Kitty).
 

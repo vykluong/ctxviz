@@ -58,6 +58,9 @@ pub struct Setup {
     /// Every candidate dir, the resolved one first ([`store::candidate_cursor_dirs`]).
     pub candidates: Vec<(PathBuf, CursorDirSource)>,
     pub state_dir: anyhow::Result<PathBuf>,
+    /// Every dir `open` and an unpinned `tui` look for `current.json` in
+    /// ([`session::candidate_state_dirs`]).
+    pub state_candidates: Vec<PathBuf>,
     /// This binary, which the status line command should run.
     pub exe: Option<PathBuf>,
     /// `KITTY_LISTEN_ON` is set.
@@ -77,6 +80,7 @@ impl Setup {
             cursor: store::try_cursor_dir_with_source(),
             candidates: store::candidate_cursor_dirs_from_env(),
             state_dir: session::try_state_dir(),
+            state_candidates: session::candidate_state_dirs(),
             exe: std::env::current_exe().ok(),
             in_kitty: std::env::var_os("KITTY_LISTEN_ON").is_some_and(|v| !v.is_empty()),
             vars,
@@ -166,6 +170,32 @@ fn has_status_line(dir: &Path) -> bool {
 /// `current.json` in `state_dir`, if readable.
 fn current_in(state_dir: &Path) -> Option<CurrentSession> {
     CurrentSession::read_from(&state_dir.join("current.json"))
+}
+
+/// The candidate state dirs that hold a valid `current.json`, the resolved
+/// state dir first, each dir once (compared canonicalized).
+fn current_holders(s: &Setup) -> Vec<(PathBuf, CurrentSession)> {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut out = Vec::new();
+    for dir in s.state_dir.iter().chain(&s.state_candidates) {
+        let c = canon(dir);
+        if seen.contains(&c) {
+            continue;
+        }
+        seen.push(c);
+        if let Some(cur) = current_in(dir) {
+            out.push((dir.clone(), cur));
+        }
+    }
+    out
+}
+
+/// The `current.json` that `open` and an unpinned `tui` use: the freshest
+/// of [`current_holders`], by the rule of [`session::freshest_current`].
+fn used_current(s: &Setup) -> Option<(PathBuf, CurrentSession)> {
+    let dirs: Vec<PathBuf> = current_holders(s).into_iter().map(|(d, _)| d).collect();
+    let now = s.now.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    session::freshest_current(&dirs, now)
 }
 
 /// `p` canonicalized, or as given when that fails.
@@ -315,7 +345,12 @@ fn other_candidates(l: &mut Lines, s: &Setup, dir: &Path) -> std::io::Result<()>
         if state.is_some_and(|d| canon(d) == canon(&other_state)) {
             continue;
         }
-        if current_in(&other_state).is_some_and(|cur| here_ts.is_none_or(|t| cur.ts > t)) {
+        // A Grok session there needs no Cursor dir fix: the readers find it
+        // themselves, and `state` reports it.
+        let newer = |cur: &CurrentSession| {
+            cur.source_kind() == Some(crate::source::SourceKind::Cursor) && here_ts.is_none_or(|t| cur.ts > t)
+        };
+        if current_in(&other_state).is_some_and(|cur| newer(&cur)) {
             let o = other.display();
             let r = dir.display();
             let than = match here_ts {
@@ -362,39 +397,69 @@ fn state(l: &mut Lines, s: &Setup, cursor: Option<&Path>) -> std::io::Result<()>
     };
     l.line(&format!("state dir: {}", dir.display()))?;
     let path = dir.join("current.json");
-    match current_in(dir) {
-        None if std::fs::symlink_metadata(&path).is_err() => {
+    let holders = current_holders(s);
+    let used = used_current(s);
+    if current_in(dir).is_none() {
+        if std::fs::symlink_metadata(&path).is_ok() {
+            l.warn(&format!("{} is unreadable or invalid", path.display()))?;
+        } else if used.is_none() {
             l.info(&format!("no {}: the status line has not run with this state dir", path.display()))?;
         }
-        None => l.warn(&format!("{} is unreadable or invalid", path.display()))?,
-        Some(cur) => {
-            let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(cur.ts);
-            let store = match &cur.store {
-                Some(p) if p.is_file() => "store exists",
-                Some(_) => "store missing",
-                None => "no store",
-            };
-            l.ok(&format!("current.json: session {}, written {}, {store}", cur.session_id, age(s.now, written)))?;
-            if let (Some(rec), Some(here)) = (&cur.cursor_dir, cursor) {
-                if canon(rec) != canon(here) {
-                    l.warn(&format!(
-                        "current.json was written for cursor dir {r}, not {}; export CTXVIZ_CURSOR_DIR={r}",
-                        here.display(),
-                        r = rec.display()
-                    ))?;
-                }
+    }
+    // The status line and this shell can resolve different state dirs (an
+    // XDG_CONFIG_HOME only one of them has), so name the file that is used.
+    if let Some((used_dir, _)) = &used {
+        let used_path = used_dir.join("current.json");
+        if holders.len() > 1 {
+            l.info(&format!(
+                "{} state dirs hold a current.json; open and an unpinned tui use the freshest, {}",
+                holders.len(),
+                used_path.display()
+            ))?;
+            for (d, c) in &holders {
+                let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(c.ts);
+                l.line(&format!(
+                    "  {}: session {}, written {}",
+                    d.join("current.json").display(),
+                    c.session_id,
+                    age(s.now, written)
+                ))?;
             }
-            let this = build_info::VERSION;
-            match cur.ctxviz_version.as_deref() {
-                Some(v) if v == this => {}
-                Some(v) => l.warn(&format!(
-                    "current.json was written by ctxviz {v}, this is {this}: restart agent after reinstalling"
-                ))?,
-                None => l.warn(&format!(
-                    "current.json was written by an older ctxviz (no version recorded), this is {this}: \
-                     restart agent after reinstalling"
-                ))?,
+        } else if canon(used_dir) != canon(dir) {
+            l.info(&format!(
+                "no {}; open and an unpinned tui use {} (another candidate state dir)",
+                path.display(),
+                used_path.display()
+            ))?;
+        }
+    }
+    if let Some((_, cur)) = used {
+        let written = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(cur.ts);
+        let store = match &cur.store {
+            Some(p) if p.is_file() => "store exists",
+            Some(_) => "store missing",
+            None => "no store",
+        };
+        l.ok(&format!("current.json: session {}, written {}, {store}", cur.session_id, age(s.now, written)))?;
+        if let (Some(rec), Some(here)) = (&cur.cursor_dir, cursor) {
+            if canon(rec) != canon(here) {
+                l.warn(&format!(
+                    "current.json was written for cursor dir {r}, not {}; export CTXVIZ_CURSOR_DIR={r}",
+                    here.display(),
+                    r = rec.display()
+                ))?;
             }
+        }
+        let this = build_info::VERSION;
+        match cur.ctxviz_version.as_deref() {
+            Some(v) if v == this => {}
+            Some(v) => l.warn(&format!(
+                "current.json was written by ctxviz {v}, this is {this}: restart agent after reinstalling"
+            ))?,
+            None => l.warn(&format!(
+                "current.json was written by an older ctxviz (no version recorded), this is {this}: \
+                 restart agent after reinstalling"
+            ))?,
         }
     }
     let stale = stale_tmp_files(dir, s.now);
@@ -722,7 +787,7 @@ fn grok_sessions(l: &mut Lines, s: &Setup, home: &Path) -> std::io::Result<()> {
 
 /// Which source `current.json` was last written for.
 fn grok_current(l: &mut Lines, s: &Setup, home: Option<&Path>) -> std::io::Result<()> {
-    let Some(cur) = s.state_dir.as_deref().ok().and_then(current_in) else {
+    let Some((_, cur)) = used_current(s) else {
         return l.info("current.json names no source yet: the status line has not run with this state dir");
     };
     match cur.source.as_deref() {
@@ -1016,7 +1081,8 @@ mod tests {
         let setup = Setup {
             cursor: Ok((dir.clone(), CursorDirSource::Home)),
             candidates: vec![(dir.clone(), CursorDirSource::Home)],
-            state_dir: Ok(state),
+            state_dir: Ok(state.clone()),
+            state_candidates: vec![state],
             exe: Some(exe()),
             in_kitty: true,
             vars: vec![("CTXVIZ_CURSOR_DIR", None), ("CURSOR_CONFIG_DIR", Some("/x\x1b[2J".into()))],
@@ -1197,6 +1263,86 @@ mod tests {
     }
 
     #[test]
+    fn setup_reports_current_json_in_several_state_dirs() {
+        let root = TempDir::new("doctor-state-candidates");
+        let (mut s, dir) = ok_setup(&root);
+        let now = CurrentSession::now_ts();
+        let here = dir.join("ctxviz");
+        let other = root.join("grok/ctxviz");
+        let grok = |ts| CurrentSession {
+            session_id: "grok-1".into(),
+            source: Some("grok".into()),
+            ctxviz_version: Some(build_info::VERSION.into()),
+            ts,
+            ..Default::default()
+        };
+        s.state_candidates = vec![here.clone(), other.clone(), here.clone()];
+        // One holder: nothing extra.
+        let (warns, text) = run_setup(&s);
+        assert_eq!(warns, 0, "{text}");
+        assert!(!text.contains("state dirs hold"), "{text}");
+
+        // A fresher Grok current.json in another candidate is the one used.
+        grok(now).write_to(&other.join("current.json")).unwrap();
+        current(&dir, now - 100, Some(build_info::VERSION)).write_to(&here.join("current.json")).unwrap();
+        let (warns, text) = run_setup(&s);
+        assert_eq!(warns, 0, "{text}");
+        let want = format!(
+            "INFO: 2 state dirs hold a current.json; open and an unpinned tui use the freshest, {}",
+            other.join("current.json").display()
+        );
+        assert!(text.contains(&want), "{text}");
+        assert!(
+            text.contains(&format!("  {}: session sess-1, written", here.join("current.json").display())),
+            "{text}"
+        );
+        assert!(text.contains("OK: current.json: session grok-1"), "{text}");
+
+        // The resolved dir's file wins when it is the newer one.
+        current(&dir, now, Some(build_info::VERSION)).write_to(&here.join("current.json")).unwrap();
+        grok(now - 100).write_to(&other.join("current.json")).unwrap();
+        let (_, text) = run_setup(&s);
+        assert!(text.contains(&format!("use the freshest, {}", here.join("current.json").display())), "{text}");
+        assert!(text.contains("OK: current.json: session sess-1"), "{text}");
+
+        // Only the other candidate has one.
+        std::fs::remove_file(here.join("current.json")).unwrap();
+        let (warns, text) = run_setup(&s);
+        assert_eq!(warns, 0, "{text}");
+        assert!(text.contains("(another candidate state dir)"), "{text}");
+        assert!(text.contains("OK: current.json: session grok-1"), "{text}");
+        assert!(!text.contains("has not run with this state dir"), "{text}");
+
+        // An invalid file in another candidate does not count as a holder.
+        current(&dir, now, Some(build_info::VERSION)).write_to(&here.join("current.json")).unwrap();
+        std::fs::write(other.join("current.json"), br#"{"session_id": "../x", "ts": 1}"#).unwrap();
+        let (warns, text) = run_setup(&s);
+        assert_eq!(warns, 0, "{text}");
+        assert!(!text.contains("state dirs hold"), "{text}");
+    }
+
+    #[test]
+    fn a_newer_grok_current_json_in_another_cursor_dir_is_no_cursor_warning() {
+        let root = TempDir::new("doctor-other-grok");
+        let (mut s, _) = ok_setup(&root);
+        let other = root.join("xdg/cursor");
+        s.candidates.push((other.clone(), CursorDirSource::XdgConfigHome));
+        s.state_candidates.push(other.join("ctxviz"));
+        let cur = CurrentSession {
+            session_id: "grok-1".into(),
+            source: Some("grok".into()),
+            ctxviz_version: Some(build_info::VERSION.into()),
+            ts: CurrentSession::now_ts() + 1,
+            ..Default::default()
+        };
+        cur.write_to(&other.join("ctxviz/current.json")).unwrap();
+        let (warns, text) = run_setup(&s);
+        assert_eq!(warns, 0, "{text}");
+        assert!(!text.contains("export CTXVIZ_CURSOR_DIR"), "{text}");
+        assert!(text.contains("2 state dirs hold a current.json"), "{text}");
+    }
+
+    #[test]
     fn setup_warns_on_missing_dirs() {
         let root = TempDir::new("doctor-dirs");
         let (mut s, _) = ok_setup(&root);
@@ -1204,6 +1350,7 @@ mod tests {
         s.cursor = Ok((missing.clone(), CursorDirSource::CtxvizEnv));
         s.candidates = vec![(missing, CursorDirSource::CtxvizEnv)];
         s.state_dir = Ok(root.join("state"));
+        s.state_candidates = vec![root.join("state")];
         let (warns, text) = run_setup(&s);
         // Not a directory, no cli-config.json, no chats dir.
         assert_eq!(warns, 3, "{text}");
@@ -1214,6 +1361,7 @@ mod tests {
         s.cursor = Err(anyhow::anyhow!("HOME is not set"));
         s.candidates.clear();
         s.state_dir = Err(anyhow::anyhow!("HOME is not set\x1b[2J"));
+        s.state_candidates.clear();
         let (warns, text) = run_setup(&s);
         assert_eq!(warns, 2, "{text}");
         assert!(text.contains("WARN: no cursor dir: HOME is not set"), "{text}");

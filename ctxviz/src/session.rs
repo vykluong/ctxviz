@@ -11,6 +11,14 @@
 //! `$CTXVIZ_CURSOR_DIR` first; `<grok home>/ctxviz` on a Grok-only machine, see
 //! [`resolve_state_dir`]), the hardened atomic writer every state file
 //! goes through, and the sweep of stale temp files.
+//!
+//! The state dir depends on the environment (`$XDG_CONFIG_HOME` picks the
+//! Cursor dir), and the status line, the shell, and a Kitty-launched
+//! `ctxviz open` do not always share one. So `current.json` is read from
+//! every candidate state dir ([`candidate_state_dirs`]), freshest first
+//! ([`freshest_current`]), and a Grok session writes a second copy when its
+//! state dir exists only because of `$XDG_CONFIG_HOME`
+//! ([`current_mirror_dir`]). `$CTXVIZ_STATE_DIR` turns both off.
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -105,6 +113,114 @@ pub fn resolve_state_dir(
 /// which [`write_atomic`] refuses to write.
 pub fn state_dir() -> PathBuf {
     try_state_dir().unwrap_or_else(|_| PathBuf::from(crate::store::NO_HOME).join(".cursor/ctxviz"))
+}
+
+/// Every state dir that may hold the `current.json` to follow, the resolved
+/// one ([`try_state_dir`]) first. See [`resolve_candidate_state_dirs`].
+pub fn candidate_state_dirs() -> Vec<PathBuf> {
+    resolve_candidate_state_dirs(
+        std::env::var_os(CTXVIZ_STATE_DIR_ENV),
+        try_state_dir().ok(),
+        crate::store::candidate_cursor_dirs_from_env().into_iter().map(|(d, _)| d).collect(),
+        crate::source::grok::try_grok_dir().ok(),
+    )
+}
+
+/// [`candidate_state_dirs`] over explicit inputs, for tests.
+///
+/// `state_env` (`$CTXVIZ_STATE_DIR`), when set and non-empty, is the only
+/// candidate: the override is absolute. Otherwise, in order and without
+/// repeats: the resolved state dir, `ctxviz` in every candidate Cursor dir
+/// ([`crate::store::candidate_cursor_dirs`]), and `<grok home>/ctxviz`. These
+/// are all the dirs [`resolve_state_dir`] can pick for an environment that
+/// differs from this one only in `$XDG_CONFIG_HOME` being unset, so a reader
+/// that has the variable finds what a writer without it wrote. The other
+/// direction (a writer whose `$XDG_CONFIG_HOME` the reader cannot see) is
+/// covered by [`current_mirror_dir`]. Nothing is created or checked on disk.
+pub fn resolve_candidate_state_dirs(
+    state_env: Option<std::ffi::OsString>,
+    resolved: Option<PathBuf>,
+    cursor_dirs: Vec<PathBuf>,
+    grok: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    if let Some(d) = state_env.filter(|d| !d.is_empty()) {
+        return vec![PathBuf::from(d)];
+    }
+    let all = resolved.into_iter().chain(cursor_dirs.into_iter().chain(grok).map(|d| d.join("ctxviz")));
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in all {
+        if !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
+}
+
+/// A `ts` this far ahead of the clock still ranks as written now; one
+/// further ahead ranks last in [`freshest_current`].
+pub const CURRENT_TS_SKEW_SECS: u64 = 5;
+
+/// The freshest valid `current.json` in `dirs`, with the dir it is in.
+/// Every file goes through [`CurrentSession::read_from`] (size cap, parse,
+/// id check); a dir without a valid one is skipped. Freshest is the highest
+/// `ts`, and a tie goes to the earlier dir, so the resolved state dir wins
+/// one. A `ts` more than [`CURRENT_TS_SKEW_SECS`] ahead of `now` (Unix
+/// seconds) ranks below every other file instead of pinning a stale session
+/// on top forever; it is still returned when it is the only valid file.
+pub fn freshest_current(dirs: &[PathBuf], now: u64) -> Option<(PathBuf, CurrentSession)> {
+    let rank = |c: &CurrentSession| if c.ts > now.saturating_add(CURRENT_TS_SKEW_SECS) { 0 } else { c.ts };
+    let mut best: Option<(PathBuf, CurrentSession)> = None;
+    for dir in dirs {
+        let Some(cur) = CurrentSession::read_from(&dir.join("current.json")) else { continue };
+        if best.as_ref().is_none_or(|(_, b)| rank(&cur) > rank(b)) {
+            best = Some((dir.clone(), cur));
+        }
+    }
+    best
+}
+
+/// Where the status line writes a second copy of a Grok session's
+/// `current.json`, if anywhere. See [`resolve_current_mirror_dir`].
+pub fn current_mirror_dir() -> Option<PathBuf> {
+    resolve_current_mirror_dir(
+        std::env::var_os(CTXVIZ_STATE_DIR_ENV),
+        crate::store::try_cursor_dir_with_source(),
+        crate::store::home,
+        || crate::source::grok::try_grok_dir().ok(),
+        Path::is_dir,
+    )
+}
+
+/// [`current_mirror_dir`] over explicit inputs, for tests.
+///
+/// A reader without `$XDG_CONFIG_HOME` cannot know `$XDG_CONFIG_HOME/cursor`,
+/// so when the state dir is `$XDG_CONFIG_HOME/cursor/ctxviz` (that Cursor dir
+/// exists and no other variable overrides it), the mirror is the state dir
+/// the same environment minus `$XDG_CONFIG_HOME` resolves to:
+/// `~/.cursor/ctxviz` when `~/.cursor` exists, else `<grok home>/ctxviz` when
+/// the Grok home exists. `None` in every other case: with `$CTXVIZ_STATE_DIR`
+/// set, when the state dir does not come from `$XDG_CONFIG_HOME` (the
+/// reader's candidates already include it), when neither base dir exists
+/// (the mirror never creates `~/.cursor` or a Grok home), or when the mirror
+/// would be the state dir itself.
+pub fn resolve_current_mirror_dir(
+    state_env: Option<std::ffi::OsString>,
+    cursor: Result<(PathBuf, crate::store::CursorDirSource)>,
+    home: impl FnOnce() -> Result<PathBuf>,
+    grok: impl FnOnce() -> Option<PathBuf>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    if state_env.is_some_and(|d| !d.is_empty()) {
+        return None;
+    }
+    let (cursor, source) = cursor.ok()?;
+    if source != crate::store::CursorDirSource::XdgConfigHome || !is_dir(&cursor) {
+        return None;
+    }
+    let home_cursor = home().ok().map(|h| h.join(".cursor")).filter(|d| is_dir(d));
+    let base = home_cursor.or_else(|| grok().filter(|g| is_dir(g)))?;
+    let dir = base.join("ctxviz");
+    (dir != cursor.join("ctxviz")).then_some(dir)
 }
 
 /// Read at most [`MAX_STATE_BYTES`]; `None` when missing, unreadable, or larger.
@@ -256,8 +372,16 @@ pub(crate) fn tighten(path: &Path, accept: impl Fn(&std::fs::Metadata) -> bool, 
 }
 
 impl CurrentSession {
+    /// The session to follow: the freshest valid `current.json` of the
+    /// candidate state dirs ([`CurrentSession::read_located`]).
     pub fn read() -> Option<CurrentSession> {
-        Self::read_from(&current_path())
+        Self::read_located().map(|(_, cur)| cur)
+    }
+
+    /// [`CurrentSession::read`] with the state dir the file was found in
+    /// ([`freshest_current`] over [`candidate_state_dirs`]).
+    pub fn read_located() -> Option<(PathBuf, CurrentSession)> {
+        freshest_current(&candidate_state_dirs(), Self::now_ts())
     }
 
     /// `None` when missing, over [`MAX_STATE_BYTES`], unparsable, or holding
@@ -267,8 +391,17 @@ impl CurrentSession {
         crate::text::valid_id(&cur.session_id).then_some(cur)
     }
 
+    /// Write to the resolved state dir. A Grok session is also written to
+    /// [`current_mirror_dir`], best effort, when there is one; a Cursor
+    /// session is written once, as before.
     pub fn write(&self) -> Result<()> {
-        self.write_to(&current_path())
+        self.write_to(&current_path())?;
+        if self.source_kind() == Some(crate::source::SourceKind::Grok) {
+            if let Some(dir) = current_mirror_dir() {
+                let _ = self.write_to(&dir.join("current.json"));
+            }
+        }
+        Ok(())
     }
 
     /// Refuses a `session_id` that is not [`crate::text::valid_id`]. Written
@@ -576,5 +709,108 @@ mod tests {
         let c = existing.join("home/.cursor");
         let got = resolve_state_dir(None, Ok((c.clone(), CursorDirSource::Home)), || panic!("resolved"), Path::is_dir);
         assert_eq!(got.unwrap(), c.join("ctxviz"));
+    }
+
+    fn cur(id: &str, ts: u64) -> CurrentSession {
+        CurrentSession { session_id: id.into(), ts, ..Default::default() }
+    }
+
+    #[test]
+    fn candidate_state_dirs_order_dedup_and_override() {
+        let p = PathBuf::from;
+        let cursors = || vec![p("/xdg/cursor"), p("/home/u/.cursor")];
+        // Resolved first, then each Cursor candidate, then the Grok home.
+        let got =
+            resolve_candidate_state_dirs(None, Some(p("/xdg/cursor/ctxviz")), cursors(), Some(p("/home/u/.grok")));
+        assert_eq!(got, vec![p("/xdg/cursor/ctxviz"), p("/home/u/.cursor/ctxviz"), p("/home/u/.grok/ctxviz")]);
+        // A Grok-only resolution leads, and is not repeated.
+        let got =
+            resolve_candidate_state_dirs(None, Some(p("/home/u/.grok/ctxviz")), cursors(), Some(p("/home/u/.grok")));
+        assert_eq!(got, vec![p("/home/u/.grok/ctxviz"), p("/xdg/cursor/ctxviz"), p("/home/u/.cursor/ctxviz")]);
+        // Nothing resolves: no candidates.
+        assert!(resolve_candidate_state_dirs(None, None, vec![], None).is_empty());
+        // CTXVIZ_STATE_DIR is the only candidate; an empty value is unset.
+        let got = resolve_candidate_state_dirs(Some("/state".into()), Some(p("/a")), cursors(), Some(p("/g")));
+        assert_eq!(got, vec![p("/state")]);
+        let got = resolve_candidate_state_dirs(Some("".into()), Some(p("/a")), vec![], None);
+        assert_eq!(got, vec![p("/a")]);
+    }
+
+    #[test]
+    fn freshest_current_takes_the_newest_valid_file() {
+        let root = crate::test_support::TempDir::new("session-freshest");
+        let dirs: Vec<PathBuf> = ["a", "b", "c", "d"].iter().map(|d| root.join(d)).collect();
+        let now = 1_000_000;
+        assert_eq!(freshest_current(&dirs, now), None);
+        cur("old", now - 50).write_to(&dirs[0].join("current.json")).unwrap();
+        cur("new", now - 10).write_to(&dirs[1].join("current.json")).unwrap();
+        let got = freshest_current(&dirs, now).unwrap();
+        assert_eq!((got.0.as_path(), got.1.session_id.as_str()), (dirs[1].as_path(), "new"));
+        // A tie goes to the earlier dir.
+        cur("tie", now - 10).write_to(&dirs[2].join("current.json")).unwrap();
+        assert_eq!(freshest_current(&dirs, now).unwrap().1.session_id, "new");
+        // An invalid id, an unparsable file, and an oversized file are skipped
+        // however new they claim to be.
+        std::fs::create_dir_all(&dirs[3]).unwrap();
+        let bad = dirs[3].join("current.json");
+        std::fs::write(
+            &bad,
+            format!(
+                r#"{{"session_id":"../x","store":null,"cwd":null,"kitty_window_id":null,"model":null,"ts":{now}}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(freshest_current(&dirs, now).unwrap().1.session_id, "new");
+        std::fs::write(&bad, "{").unwrap();
+        assert_eq!(freshest_current(&dirs, now).unwrap().1.session_id, "new");
+        std::fs::write(&bad, vec![b' '; MAX_STATE_BYTES as usize + 1]).unwrap();
+        assert_eq!(freshest_current(&dirs, now).unwrap().1.session_id, "new");
+        // Slight clock skew is fine; a far-future stamp ranks last, but is
+        // still used when nothing else is valid.
+        cur("skew", now + CURRENT_TS_SKEW_SECS).write_to(&bad).unwrap();
+        assert_eq!(freshest_current(&dirs, now).unwrap().1.session_id, "skew");
+        cur("future", now + 3600).write_to(&bad).unwrap();
+        assert_eq!(freshest_current(&dirs, now).unwrap().1.session_id, "new");
+        assert_eq!(freshest_current(&dirs[3..], now).unwrap().1.session_id, "future");
+    }
+
+    #[test]
+    fn current_mirror_dir_only_for_an_xdg_state_dir() {
+        use crate::store::CursorDirSource;
+        let root = crate::test_support::TempDir::new("session-mirror");
+        let (xdg, home, grok) = (root.join("xdg/cursor"), root.join("home"), root.join("home/.grok"));
+        let mirror = |state: Option<&str>, cursor: &Path, source| {
+            resolve_current_mirror_dir(
+                state.map(Into::into),
+                Ok((cursor.to_path_buf(), source)),
+                || Ok(home.clone()),
+                || Some(grok.clone()),
+                Path::is_dir,
+            )
+        };
+        let x = CursorDirSource::XdgConfigHome;
+        // No XDG Cursor dir on disk: the state dir is not under it, no mirror.
+        std::fs::create_dir_all(&grok).unwrap();
+        assert_eq!(mirror(None, &xdg, x), None);
+        // State under $XDG_CONFIG_HOME/cursor: mirror to the Grok home, or to
+        // ~/.cursor once that exists (what a reader without XDG resolves).
+        std::fs::create_dir_all(&xdg).unwrap();
+        assert_eq!(mirror(None, &xdg, x), Some(grok.join("ctxviz")));
+        std::fs::create_dir_all(home.join(".cursor")).unwrap();
+        assert_eq!(mirror(None, &xdg, x), Some(home.join(".cursor/ctxviz")));
+        // Never with CTXVIZ_STATE_DIR, nor for a dir another variable chose.
+        assert_eq!(mirror(Some("/state"), &xdg, x), None);
+        assert_eq!(mirror(Some(""), &xdg, x), Some(home.join(".cursor/ctxviz")));
+        for source in [CursorDirSource::CtxvizEnv, CursorDirSource::ConfigDirEnv, CursorDirSource::Home] {
+            assert_eq!(mirror(None, &xdg, source), None, "{source}");
+        }
+        // XDG_CONFIG_HOME pointing at the home itself: nothing to mirror.
+        assert_eq!(mirror(None, &home.join(".cursor"), x), None);
+        // Neither base dir exists: nothing is created for a mirror.
+        let bare = root.join("bare");
+        let got = resolve_current_mirror_dir(None, Ok((xdg.clone(), x)), || Ok(bare.clone()), || None, Path::is_dir);
+        assert_eq!(got, None);
+        let got = resolve_current_mirror_dir(None, Err(anyhow::anyhow!("no home")), || Ok(bare), || None, Path::is_dir);
+        assert_eq!(got, None);
     }
 }

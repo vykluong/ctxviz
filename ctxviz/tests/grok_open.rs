@@ -79,17 +79,46 @@ fn grok_only_home_uses_grok_state_dir() {
 }
 
 #[test]
-fn cursor_home_keeps_cursor_state_dir() {
-    // Both dirs on disk: the state dir stays ~/.cursor/ctxviz, so the
-    // current.json in ~/.grok/ctxviz is not read.
+fn cursor_home_still_finds_the_grok_state_dir() {
+    // Both dirs on disk: the state dir stays ~/.cursor/ctxviz (open.log goes
+    // there), but a status line that resolved ~/.grok/ctxviz (its environment
+    // had an XDG_CONFIG_HOME without a cursor dir) is still followed.
     let root = TempDir::new("grok-open-both");
     let home = root.0.join("home");
     std::fs::create_dir_all(home.join(".cursor")).unwrap();
     write_grok_current(&home.join(".grok/ctxviz"));
     let out = run_open(&home, &[]);
+    assert_grok_message(&out);
+    assert!(home.join(".cursor/ctxviz/open.log").is_file());
+    assert!(!home.join(".grok/ctxviz/open.log").exists());
+}
+
+#[test]
+fn open_reads_the_xdg_state_dir_and_the_home_one() {
+    // The shell has XDG_CONFIG_HOME (with a cursor dir), the status line did
+    // not: current.json is in ~/.cursor/ctxviz, the state dir resolves under
+    // XDG, and open still finds the session.
+    let root = TempDir::new("grok-open-xdg-reader");
+    let home = root.0.join("home");
+    let xdg = root.0.join("xdg");
+    std::fs::create_dir_all(xdg.join("cursor")).unwrap();
+    write_grok_current(&home.join(".cursor/ctxviz"));
+    let out = run_open(&home, &[("XDG_CONFIG_HOME", &xdg)]);
+    assert_grok_message(&out);
+    assert!(xdg.join("cursor/ctxviz/open.log").is_file());
+}
+
+#[test]
+fn state_dir_override_reads_no_other_candidate() {
+    // CTXVIZ_STATE_DIR is absolute: a current.json elsewhere is not read.
+    let root = TempDir::new("grok-open-override");
+    let home = root.0.join("home");
+    write_grok_current(&home.join(".grok/ctxviz"));
+    let state = root.0.join("state");
+    let out = run_open(&home, &[("CTXVIZ_STATE_DIR", &state)]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains(".cursor/ctxviz/current.json"), "{stderr}");
+    assert!(stderr.contains("state/current.json missing or unreadable"), "{stderr}");
 }
 
 #[test]

@@ -422,7 +422,8 @@ fn after_render(change: Option<BandChange>) {
 
 /// Best effort: `<state dir>/current.json` for `ctxviz open` and the TUI,
 /// with the cursor dir the store was found in. The state dir is the resolved
-/// one even when the store came from another candidate dir.
+/// one even when the store came from another candidate dir. A Grok session
+/// may get a second copy ([`crate::session::current_mirror_dir`]).
 fn record_session(p: &StatusPayload, located: SessionDirs<'_>) {
     let Some(current) = current_session(p, located) else { return };
     let _ = catch_unwind(|| current.write());
