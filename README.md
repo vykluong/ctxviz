@@ -257,7 +257,7 @@ ctxviz open            # opens the TUI in a split next to the agent, keeps the a
 ctxviz open --focus    # same, but focus the split if it is already open
 ```
 
-`ctxviz open` finds the agent window and the session store from `current.json` in the [state dir](#files-ctxviz-writes), which the status line writes on every update. So the status line must be configured first, and the agent must have rendered at least once. Like the TUI, it takes the freshest `current.json` of the candidate state dirs, so a shortcut that Kitty starts without your shell's `XDG_CONFIG_HOME` still finds the session. It passes its resolved state dir (and Cursor dir) to the split as `CTXVIZ_STATE_DIR` and `CTXVIZ_CURSOR_DIR`, and `CTXVIZ_GROK_DIR` when the Grok home was set explicitly with `CTXVIZ_GROK_DIR` or `GROK_HOME` (all with `kitten @ launch --env`), so the TUI reads the same dirs as the `ctxviz open` that started it.
+`ctxviz open` finds the agent window and the session store from `current.json` in the [state dir](#files-ctxviz-writes), which the status line writes on every update. So the status line must be configured first, and the agent must have rendered at least once. Like the TUI, it takes the freshest `current.json` of the candidate state dirs, and a Grok status line also writes `current.json` where a process without your shell's variables looks, so a shortcut that Kitty starts without your shell's `XDG_CONFIG_HOME`, `CTXVIZ_CURSOR_DIR`, or `CURSOR_CONFIG_DIR` still finds the session. It passes its resolved state dir (and Cursor dir) to the split as `CTXVIZ_STATE_DIR` and `CTXVIZ_CURSOR_DIR`, and `CTXVIZ_GROK_DIR` when the Grok home was set explicitly with `CTXVIZ_GROK_DIR` or `GROK_HOME` (all with `kitten @ launch --env`), so the TUI reads the same dirs as the `ctxviz open` that started it.
 
 For a keyboard shortcut, add to `kitty.conf`, replacing the path with the output of `command -v ctxviz`:
 
@@ -271,6 +271,8 @@ Notes:
 
 - The split is placed with `--location=vsplit`. For a true side-by-side split the tab must use Kitty's `splits` layout; other layouts (`fat`, `tall`, `stack`) place the new window wherever that layout decides. Switch a tab with `kitten @ goto-layout splits`, or put `splits` first in `enabled_layouts`.
 - Running `ctxviz open` twice does not open a second split. It reports the existing window id.
+- Without `--focus`, a split opened while the agent's tab is in the background does not take over that tab: the window that was active there stays active.
+- If the agent window recorded in `current.json` is no longer open (a stale file, or one from another Kitty instance), `ctxviz open` says so instead of launching. Send a message in the agent so the status line rewrites the file.
 
 While the status line runs inside Kitty it also colors the agent's tab when usage crosses 80% (orange) and 90% (red), with hysteresis so the color does not flap. The TUI sends a desktop notification on the same crossings (threshold set with `n`) and shows a progress indicator in the tab while a checkpoint is less than two seconds old. Try all three without waiting for a real 85% session:
 

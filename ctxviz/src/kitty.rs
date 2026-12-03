@@ -155,21 +155,35 @@ pub fn find_window_by_var(k: &Kitty, name: &str, value: &str) -> Result<Option<u
     find_in_ls(&json, name, value)
 }
 
-fn find_in_ls(json: &str, name: &str, value: &str) -> Result<Option<u64>> {
-    let v: serde_json::Value = serde_json::from_str(json).context("kitten @ ls: output is not JSON")?;
-    let empty = Vec::new();
-    for os in v.as_array().unwrap_or(&empty) {
-        for tab in os["tabs"].as_array().unwrap_or(&empty) {
-            for w in tab["windows"].as_array().unwrap_or(&empty) {
-                if w["user_vars"][name].as_str() == Some(value) {
-                    if let Some(id) = w["id"].as_u64() {
-                        return Ok(Some(id));
-                    }
-                }
-            }
-        }
+fn parse_ls(json: &str) -> Result<serde_json::Value> {
+    serde_json::from_str(json).context("kitten @ ls: output is not JSON")
+}
+
+/// Every window object in a parsed `kitten @ ls`.
+fn ls_windows(ls: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    fn arr(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+        v.as_array().into_iter().flatten()
     }
-    Ok(None)
+    arr(ls).flat_map(|os| arr(&os["tabs"])).flat_map(|tab| arr(&tab["windows"]))
+}
+
+fn find_in_ls(json: &str, name: &str, value: &str) -> Result<Option<u64>> {
+    Ok(find_var(&parse_ls(json)?, name, value))
+}
+
+fn find_var(ls: &serde_json::Value, name: &str, value: &str) -> Option<u64> {
+    ls_windows(ls).find(|w| w["user_vars"][name].as_str() == Some(value)).and_then(|w| w["id"].as_u64())
+}
+
+/// Whether a window with this id is listed.
+fn has_window(ls: &serde_json::Value, id: u64) -> bool {
+    ls_windows(ls).any(|w| w["id"].as_u64() == Some(id))
+}
+
+/// Whether window `id` is the active window of its tab. False when it is not
+/// listed or the listing has no `is_active` for it.
+fn is_active_in_tab(ls: &serde_json::Value, id: u64) -> bool {
+    ls_windows(ls).any(|w| w["id"].as_u64() == Some(id) && w["is_active"].as_bool() == Some(true))
 }
 
 /// Parse a Kitty window id (from `KITTY_WINDOW_ID` or `current.json`) before
@@ -372,6 +386,15 @@ pub enum Opened {
 
 /// Find the session's split by user var; focus it when `focus`, else leave the
 /// agent focused. Launch a new split when none exists.
+///
+/// The agent window must be listed by `kitten @ ls` before a launch: a
+/// `current.json` left by a session whose window is gone would otherwise fail
+/// in Kitty with an error that names no cause.
+///
+/// `--keep-focus` keeps the globally focused window, so a split launched into
+/// a tab that is not the focused one becomes that tab's active window. In that
+/// case the tab's previously active window is made active again, best effort
+/// and without switching tabs ([`restore_tab_focus`]).
 pub fn focus_or_launch(
     k: &Kitty,
     session_id: &str,
@@ -384,13 +407,39 @@ pub fn focus_or_launch(
     if !valid_id(session_id) {
         bail!("refusing session id {:?}: not a plain identifier", sanitize_single_line(session_id));
     }
-    if let Some(id) = find_window_by_var(k, "ctxviz_session", session_id)? {
+    let ls = parse_ls(&remote(k, &["ls"])?)?;
+    if let Some(id) = find_var(&ls, "ctxviz_session", session_id) {
         if focus {
             focus_window(k, id)?;
         }
         return Ok(Opened::Existing(id));
     }
-    launch_split(k, session_id, store, cwd, theme, theme_file).map(Opened::Launched)
+    let agent = agent_window(k)?;
+    if !has_window(&ls, agent) {
+        bail!("{}", missing_agent_window(agent, session_id));
+    }
+    let id = launch_split(k, session_id, store, cwd, theme, theme_file)?;
+    restore_tab_focus(k, id);
+    Ok(Opened::Launched(id))
+}
+
+/// The error for an agent window that this Kitty does not list.
+fn missing_agent_window(agent: u64, session_id: &str) -> String {
+    format!(
+        "agent window {agent} of session {} is not open in this Kitty: current.json is stale or from \
+         another Kitty instance; send a message in the agent so its status line rewrites it, or run ctxviz doctor",
+        sanitize_single_line(session_id)
+    )
+}
+
+/// Best effort: when the just launched split `id` ended up as its tab's
+/// active window, make the previously active window of that tab active again
+/// (`nth_window -1`, run in the split's tab, which does not switch tabs).
+fn restore_tab_focus(k: &Kitty, id: u64) {
+    let Ok(ls) = remote(k, &["ls"]).and_then(|json| parse_ls(&json)) else { return };
+    if is_active_in_tab(&ls, id) {
+        let _ = remote(k, &["action", "--match", &format!("id:{id}"), "nth_window", "-1"]);
+    }
 }
 
 /// Tab bg for themes without truecolor paints (Ansi, Plain): Modus dark warn.
@@ -600,6 +649,29 @@ mod tests {
             {"id":31,"user_vars":{"ctxviz_session":"abc"}}]}]}]"#;
         assert_eq!(find_in_ls(json, "ctxviz_session", "abc").unwrap(), Some(31));
         assert_eq!(find_in_ls(json, "ctxviz_session", "zzz").unwrap(), None);
+        assert!(find_in_ls("not json", "ctxviz_session", "abc").is_err());
+    }
+
+    #[test]
+    fn ls_walk_knows_listed_and_active_windows() {
+        let ls = parse_ls(
+            r#"[{"tabs":[{"windows":[{"id":1,"is_active":true}]},
+                {"windows":[{"id":29,"is_active":false},{"id":30,"is_active":true},{"id":31}]}]}]"#,
+        )
+        .unwrap();
+        assert!(has_window(&ls, 29) && has_window(&ls, 31));
+        assert!(!has_window(&ls, 2));
+        assert!(is_active_in_tab(&ls, 30) && is_active_in_tab(&ls, 1));
+        // Not active, no `is_active` key, not listed.
+        assert!(!is_active_in_tab(&ls, 29) && !is_active_in_tab(&ls, 31) && !is_active_in_tab(&ls, 2));
+        assert!(!has_window(&parse_ls("{}").unwrap(), 1));
+    }
+
+    #[test]
+    fn missing_agent_window_names_the_window_and_the_cause() {
+        let msg = missing_agent_window(2, "abc");
+        assert!(msg.contains("agent window 2 of session abc is not open in this Kitty"), "{msg}");
+        assert!(msg.contains("current.json is stale") && msg.contains("ctxviz doctor"), "{msg}");
     }
 
     #[test]
