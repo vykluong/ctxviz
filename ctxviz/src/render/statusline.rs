@@ -228,10 +228,11 @@ impl StatusPayload {
         m.display_name.as_deref().or(m.id.as_deref()).filter(|s| !s.is_empty())
     }
 
-    /// True when the payload carries a Grok-only field (`schema_version` or
-    /// `transcript_path`). Cursor sends neither.
+    /// True when the payload carries `schema_version`, the one Grok-only
+    /// field. Cursor also sends `transcript_path` (an `agent-transcripts`
+    /// `.jsonl`), `version` and `session_name`, so none of those mark Grok.
     pub fn looks_like_grok(&self) -> bool {
-        self.schema_version.is_some() || self.transcript_path.as_deref().is_some_and(|s| !s.is_empty())
+        self.schema_version.is_some()
     }
 
     /// `workspace.branch` from the payload, sanitized and cut to
@@ -1782,5 +1783,74 @@ mod tests {
         let bare = StatusPayload::parse(r#"{"session_id":"x"}"#).unwrap();
         let (name, badge) = model_badge(&bare);
         assert_eq!((text(&name).as_str(), badge.is_empty()), ("Cursor", true));
+    }
+
+    /// The keys a real Cursor CLI payload carries beyond the ones ctxviz reads.
+    const CURSOR_EXTRA: &str = r#""transcript_path":"/Users/u/.cursor/projects/p/agent-transcripts/0198c0de.jsonl",
+        "version":"2026.11.20","session_name":"refactor","output_style":"default","autorun":false,
+        "worktree":{"name":"wt","path":"/nonexistent/ctxviz-cursor/wt"},
+        "workspace":{"current_dir":"/nonexistent/ctxviz-cursor/app","added_dirs":["/nonexistent/ctxviz-cursor/lib"]},"#;
+
+    fn cursor_payload(extra: &str) -> String {
+        format!(
+            r#"{{"session_id":"0198c0de","cwd":"/nonexistent/ctxviz-cursor/app",{extra}
+               "model":{{"display_name":"Claude Opus 5.5 300K Medium","param_summary":"300K Medium"}},
+               "context_window":{{"used_percentage":5,"context_window_size":300000{cu}}},"render_width_chars":120}}"#,
+            cu = if extra.is_empty() {
+                ""
+            } else {
+                r#","current_usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3}"#
+            }
+        )
+    }
+
+    /// A realistic Cursor payload carries `transcript_path`, `version` and
+    /// `session_name` but no `schema_version`: it is not Grok, and the extra
+    /// keys do not change a byte of the output.
+    #[test]
+    fn realistic_cursor_payload_is_not_grok_and_renders_identically() {
+        let full = StatusPayload::parse(&cursor_payload(CURSOR_EXTRA)).unwrap();
+        let bare = StatusPayload::parse(&cursor_payload("")).unwrap();
+        assert!(full.transcript_path.as_deref().is_some_and(|s| s.ends_with(".jsonl")));
+        assert!(!full.looks_like_grok() && !bare.looks_like_grok());
+        let t = Theme::plain();
+        for opts in all_layouts().into_iter().chain(no_git_opts()) {
+            assert_eq!(
+                render_themed(&full, None, &Trend::default(), &t, opts),
+                render_themed(&bare, None, &Trend::default(), &t, opts),
+                "{opts:?}"
+            );
+        }
+        assert_eq!(text(&model_badge(&full).0), text(&model_badge(&bare).0));
+    }
+
+    #[test]
+    fn payload_branch_wins_over_git_head() {
+        let dir = crate::test_support::TempDir::new("statusline-payload-branch");
+        std::fs::create_dir(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/from-head\n").unwrap();
+        let bare = StatusPayload::default();
+        assert_eq!(branch_for(&bare, &dir).as_deref(), Some("from-head"));
+        let p = StatusPayload::parse(r#"{"workspace":{"branch":"from-payload"}}"#).unwrap();
+        assert_eq!(branch_for(&p, &dir).as_deref(), Some("from-payload"));
+    }
+
+    #[test]
+    fn hostile_branch_and_effort_are_terminal_safe() {
+        let p = StatusPayload::parse(
+            r#"{"session_id":"s","schema_version":1,"model":{"display_name":"Grok 4.5"},
+                "workspace":{"current_dir":"/nonexistent/ctxviz-hostile","branch":"x\u001b]0;pwn\u0007\u001b[2Jy"},
+                "effort":{"level":"\u001b[31mhigh\u009b2J"},
+                "context_window":{"used_percentage":5,"context_window_size":300000}}"#,
+        )
+        .unwrap();
+        let t = Theme::plain();
+        for opts in all_layouts() {
+            let out = render_themed(&p, None, &Trend::default(), &t, opts);
+            let visible = strip_ansi(&out);
+            assert!(!out.contains("\u{1b}]") && !out.contains('\u{7}') && !out.contains('\u{9b}'), "{out:?}");
+            assert!(!out.contains("\u{1b}[2J") && !out.contains("\u{1b}[31m"), "{out:?}");
+            assert!(!visible.chars().any(|c| c.is_control() && c != '\n'), "{visible:?}");
+        }
     }
 }

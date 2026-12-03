@@ -11,6 +11,7 @@
 //! callers that hold a concrete Cursor store keep working unchanged.
 
 pub mod cursor;
+pub mod grok;
 
 use crate::model::breakdown::{RootInfo, TokenDetails};
 use crate::store::{MetaRow, Store, WriteStamp};

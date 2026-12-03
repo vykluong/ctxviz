@@ -39,6 +39,14 @@ pub struct CurrentSession {
     /// Version of the ctxviz binary that wrote the file. Absent in older files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ctxviz_version: Option<String>,
+    /// The agent CLI the session belongs to (`"grok"`); absent means Cursor,
+    /// which is what every file written before this field existed holds.
+    /// Never written for Cursor sessions, so their file is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The resolved Grok home, for Grok sessions. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_dir: Option<PathBuf>,
 }
 
 /// Overrides the state dir.
@@ -218,6 +226,16 @@ impl CurrentSession {
         write_atomic_with(path, &serde_json::to_vec_pretty(self)?, Durability::NoSync)
     }
 
+    /// The session's source: Cursor when `source` is absent, `None` for a
+    /// value this binary does not know (written by a newer one).
+    pub fn source_kind(&self) -> Option<crate::source::SourceKind> {
+        use crate::source::SourceKind;
+        match self.source.as_deref() {
+            None => Some(SourceKind::Cursor),
+            Some(s) => [SourceKind::Cursor, SourceKind::Grok].into_iter().find(|k| k.as_str() == s),
+        }
+    }
+
     pub fn now_ts() -> u64 {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
     }
@@ -342,6 +360,46 @@ mod tests {
         let new = CurrentSession { cursor_dir: Some("/c".into()), ctxviz_version: Some("1.2.3".into()), ..cur };
         new.write_to(&path).unwrap();
         assert_eq!(CurrentSession::read_from(&path), Some(new));
+    }
+
+    #[test]
+    fn current_session_source_fields_round_trip() {
+        use crate::source::SourceKind;
+        let root = crate::test_support::TempDir::new("session-source-fields");
+        let path = root.join("current.json");
+        let cursor = CurrentSession { session_id: "abc".into(), ts: 7, ..Default::default() };
+        cursor.write_to(&path).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(!json.contains("source") && !json.contains("grok_dir"), "{json}");
+        let back = CurrentSession::read_from(&path).unwrap();
+        assert_eq!((back.source_kind(), &back), (Some(SourceKind::Cursor), &cursor));
+
+        let grok = CurrentSession { source: Some("grok".into()), grok_dir: Some("/g/.grok".into()), ..cursor };
+        grok.write_to(&path).unwrap();
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains(r#""source": "grok""#) && json.contains(r#""grok_dir": "/g/.grok""#), "{json}");
+        let back = CurrentSession::read_from(&path).unwrap();
+        assert_eq!((back.source_kind(), &back), (Some(SourceKind::Grok), &grok));
+
+        // The previous struct (no new fields) still reads the new file.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Old {
+            session_id: String,
+            store: Option<PathBuf>,
+            cwd: Option<PathBuf>,
+            kitty_window_id: Option<String>,
+            model: Option<String>,
+            ts: u64,
+            #[serde(default)]
+            cursor_dir: Option<PathBuf>,
+            #[serde(default)]
+            ctxviz_version: Option<String>,
+        }
+        let old: Old = serde_json::from_str(&json).unwrap();
+        assert_eq!((old.session_id.as_str(), old.ts), ("abc", 7));
+        // An unknown source from a newer binary reads as unknown, not Cursor.
+        assert_eq!(CurrentSession { source: Some("other".into()), ..grok }.source_kind(), None);
     }
 
     #[test]
