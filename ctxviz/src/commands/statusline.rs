@@ -11,8 +11,10 @@
 //!   wire type): log the error to stderr and render the payload-only row,
 //!   exit 0, so a bad root never blanks the row;
 //! - transient errors (busy, unreadable store, root id present but its blob
-//!   not yet visible): exit 1 with empty stdout, so Cursor keeps the previous
-//!   text;
+//!   not yet visible): for Cursor, exit 1 with empty stdout, so Cursor keeps
+//!   the previous text; for Grok, which paints `[status line: exit N]` over a
+//!   silent failure, log to stderr (never painted) and render the
+//!   payload-only row, exit 0;
 //! - a panic anywhere in the store path still yields the payload-only row.
 //!
 //! Source: `--source`, else `CTXVIZ_SOURCE` (an invalid value is logged and
@@ -146,9 +148,11 @@ pub fn locate(
 /// SEAM(grok reader): the Grok session lookup. There is no Grok store reader
 /// yet, so this always reports "no store" and the row is payload-only. When
 /// the reader lands, look `session_id` (already [`text::valid_id`]) up under
-/// `grok_dir` here with the same contract as [`lookup_in`]: `Missing` for no
-/// session or no breakdown yet, `Undecodable` for a bad record, `Err` only
-/// for transient errors.
+/// `grok_dir` here: `Missing` for no session, no breakdown yet, or a missing
+/// or non-directory `grok_dir`; `Undecodable` for a bad record; `Err` for
+/// transient errors. Unlike Cursor, Grok has no "keep the previous row" exit:
+/// [`row_for`] degrades a Grok `Err` to the payload-only row (exit 0) and logs
+/// it to stderr, which Grok never paints.
 pub fn grok_lookup(session_id: &str, grok_dir: &Path) -> Result<Lookup> {
     let _ = (session_id, grok_dir);
     Ok(Lookup::Missing)
@@ -167,6 +171,39 @@ pub fn read_payload(r: impl Read) -> Result<String> {
         anyhow::bail!("status line payload is larger than {MAX_PAYLOAD_BYTES} bytes");
     }
     Ok(input)
+}
+
+/// What `run` does with a lookup result.
+#[derive(Debug)]
+pub enum RowAction {
+    /// Render, with the breakdown or payload-only (`None`).
+    Render(Option<TokenDetails>),
+    /// Print nothing and exit 1, so the agent keeps the previous row.
+    KeepPrevious,
+}
+
+/// Map a lookup result to the row. Errors are logged to stderr. A transient
+/// `Err` keeps the previous row for Cursor; for Grok, where a silent failure
+/// paints `[status line: exit N]`, it degrades to the payload-only row.
+pub fn row_for(kind: SourceKind, looked_up: Result<Lookup>) -> RowAction {
+    match looked_up {
+        Ok(Lookup::Details(td)) => RowAction::Render(Some(td)),
+        Ok(Lookup::Missing) => RowAction::Render(None),
+        Ok(Lookup::Undecodable(e)) => {
+            eprintln!("ctxviz statusline: {e:#}; showing the payload-only row");
+            RowAction::Render(None)
+        }
+        Err(e) => match kind {
+            SourceKind::Cursor => {
+                eprintln!("ctxviz statusline: {e:#}");
+                RowAction::KeepPrevious
+            }
+            SourceKind::Grok => {
+                eprintln!("ctxviz statusline: {e:#}; showing the payload-only row");
+                RowAction::Render(None)
+            }
+        },
+    }
 }
 
 /// What the store lookup produced.
@@ -251,17 +288,9 @@ pub fn run(args: Args) -> Result<i32> {
         }
     };
 
-    let details = match looked_up {
-        Ok(Lookup::Details(td)) => Some(td),
-        Ok(Lookup::Missing) => None,
-        Ok(Lookup::Undecodable(e)) => {
-            eprintln!("ctxviz statusline: {e:#}; showing the payload-only row");
-            None
-        }
-        Err(e) => {
-            eprintln!("ctxviz statusline: {e:#}");
-            return Ok(1);
-        }
+    let details = match row_for(kind, looked_up) {
+        RowAction::Render(details) => details,
+        RowAction::KeepPrevious => return Ok(1),
     };
 
     // Timeline: row 2 trend (sparkline + last delta) and band tracking. Any
@@ -475,6 +504,31 @@ mod tests {
         b.meta(&serde_json::json!({ "agentId": "abc", "latestRootBlobId": "r1" }));
         let store = Store::open(b.finish()).unwrap();
         assert!(lookup_in(&store).is_err());
+    }
+
+    #[test]
+    fn transient_error_keeps_cursor_row_but_grok_degrades() {
+        // Cursor: a dangling root is transient, so nothing prints and run exits 1.
+        let dir = crate::test_support::TempDir::new("statusline-dangling-cursor");
+        let b = crate::test_support::StoreBuilder::create(&dir.join("store.db"));
+        b.meta(&serde_json::json!({ "agentId": "abc", "latestRootBlobId": "r1" }));
+        let store = Store::open(b.finish()).unwrap();
+        assert!(matches!(row_for(SourceKind::Cursor, lookup_in(&store)), RowAction::KeepPrevious));
+        // Grok: the same kind of error renders the payload-only row (exit 0).
+        let p = grok_payload("g1");
+        let RowAction::Render(details) = row_for(SourceKind::Grok, Err(anyhow::anyhow!("store busy"))) else {
+            panic!("Grok transient error kept the previous row")
+        };
+        assert!(details.is_none());
+        let opts = RenderOpts { rows: Rows::One, bar: BarStyle::default(), layout: Layout::Classic, no_git: true };
+        let out = sl::strip_ansi(&sl::render_with(&p, details.as_ref(), &Trend::default(), opts));
+        assert!(out.contains("Grok 4.5") && out.contains("51.2K/256K"), "{out}");
+        // Non-error results behave the same for both sources.
+        for kind in [SourceKind::Cursor, SourceKind::Grok] {
+            assert!(matches!(row_for(kind, Ok(Lookup::Missing)), RowAction::Render(None)));
+            let bad = Lookup::Undecodable(anyhow::anyhow!("bad root"));
+            assert!(matches!(row_for(kind, Ok(bad)), RowAction::Render(None)));
+        }
     }
 
     #[test]
