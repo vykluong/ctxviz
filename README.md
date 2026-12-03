@@ -1,6 +1,6 @@
 # ctxviz
 
-Live context-window visualizer for interactive Grok Build TUI sessions (`grok`, also started as `agent`).
+Live context-window visualizer for interactive Grok Build TUI sessions. Grok Build is started as `grok`, and as `agent` where Grok Build owns that name; the deprecated Cursor CLI is `cursor-agent`.
 
 ctxviz reads the session store that the agent writes as it works and shows you where your context window is going: how full it is, which categories (system prompt, tools, rules, skills, conversation) take the space, how usage grew turn by turn, and when compaction happened. It is one small Rust binary with two surfaces:
 
@@ -307,7 +307,7 @@ It prints the version, the Cursor CLI checks (see [Doctor's Cursor checks](#doct
 
 - **Variables.** `CTXVIZ_GROK_DIR` and `GROK_HOME` as doctor sees them (`-` when unset).
 - **Grok home.** The resolved dir and the variable that chose it, as `grok home: <path> (from $GROK_HOME)`, or an `INFO:` when it does not exist yet.
-- **Status line wiring.** `<grok home>/config.toml` (capped at 1 MiB): when it is missing or has no `[ui.status_line]`, doctor prints the section to add. `OK:` when the command runs this binary with `statusline`. A `WARN:` when the file is not a regular file, unreadable, or not valid TOML, the section is not a table, `type` is not `"command"`, the command is empty, its program is not found, it runs another ctxviz binary, or it runs this binary without `statusline`. When the section exists, doctor adds the reminder that Grok reads it only at startup.
+- **Status line wiring.** `<grok home>/config.toml` (capped at 1 MiB): when it is missing or has no `[ui.status_line]`, doctor prints the section to add. `OK:` when the command runs this binary with `statusline`. An `INFO:` when `type` is `"disabled"` (also when it is missing), `"off"`, `"none"`, `"hidden"`, or `"builtin"`, since Grok then runs no command; when doctor cannot resolve the program without a shell (for example a program word with a variable, escape, or other shell syntax in it, or a `~user` path); when the command runs something other than a ctxviz binary, such as a wrapper script; or when this binary's own path is unknown. A `WARN:` when the file is not a regular file, unreadable, or not valid TOML, the section is not a table, `type` is not a string or is any other value, the command is empty, its program is not found, it runs another ctxviz binary, or it runs this binary without `statusline`. When the section exists, doctor adds the reminder that Grok reads it only at startup.
 - **Sessions.** The Grok `sessions` dir with its project and session counts and the age of the newest write.
 - **`current.json` source.** Whether the status line last ran for Grok or Cursor. A `WARN:` when it recorded a different Grok home than the one your shell resolves, with the `export CTXVIZ_GROK_DIR=...` that fixes it.
 
@@ -356,7 +356,7 @@ The state dir (see [Files ctxviz writes](#files-ctxviz-writes)) is:
 3. else `<grok home>/ctxviz`, when the Grok home exists;
 4. else `~/.cursor/ctxviz`.
 
-So on a machine without `~/.cursor`, state goes to `~/.grok/ctxviz`; on a machine that also has `~/.cursor`, it stays in `~/.cursor/ctxviz`.
+Step 2 counts a Cursor dir chosen by `CTXVIZ_CURSOR_DIR`, `CURSOR_CONFIG_DIR`, or `XDG_CONFIG_HOME` even when that dir does not exist. So on a machine without `~/.cursor` and with none of those variables set, state goes to `<grok home>/ctxviz`; on a machine that has `~/.cursor`, it stays in `~/.cursor/ctxviz`. With `XDG_CONFIG_HOME` set (common on Linux) or `CURSOR_CONFIG_DIR` set, state goes to `$XDG_CONFIG_HOME/cursor/ctxviz` or `$CURSOR_CONFIG_DIR/ctxviz`, which ctxviz creates even when no Cursor CLI is installed. Set `CTXVIZ_STATE_DIR` to put it elsewhere; `ctxviz doctor` prints the state dir it uses.
 
 ## What differs for Grok
 
@@ -414,7 +414,7 @@ See [SECURITY.md](SECURITY.md) for the threat model, accepted risks, and how to 
   echo '{"schema_version":1,"session_id":"<id>","cwd":"'"$PWD"'","model":{"display_name":"Grok"},"context_window":{"context_tokens":30000,"context_window_size":200000},"render_width_chars":120}' | ctxviz statusline
   ```
 
-  Any `ctxviz statusline: ...` message on stderr is the reason the breakdown is missing.
+  Any `ctxviz statusline: ...` message on stderr is the reason the breakdown is missing. This payload carries `schema_version`, so it exercises the Grok path; to test a Cursor status line, see [Cursor troubleshooting](#cursor-troubleshooting).
 - **`ctxviz open: not in Kitty`.** `KITTY_LISTEN_ON` is not set in that shell. Check the `listen_on` line in `kitty.conf` and restart Kitty.
 - **The `kitty.conf` shortcut does nothing.** A background launch has no window, so its errors are invisible. Every failed `ctxviz open` appends a line to `open.log` in the state dir (`ctxviz doctor` prints the state dir). A `not in Kitty` line means the mapping lacks `--allow-remote-control`. If Kitty shows a "Failed to run background process" window instead, use the absolute path to `ctxviz` (see section 4).
 - **The TUI or `ctxviz open` cannot find the session.** Run `ctxviz doctor` from the same shell. Its `WARN:` lines name the cause, for example a shell that resolves a different Grok home than the agent (set `CTXVIZ_GROK_DIR`), no `[ui.status_line]` in `config.toml`, or a status line command that points at another binary. See [Diagnose setup and a store](#diagnose-setup-and-a-store).
@@ -438,7 +438,18 @@ Run `ctxviz doctor` and note the `cursor dir` it reports (`~/.cursor` by default
 }
 ```
 
-Run `ctxviz doctor` again to confirm: the Cursor status line check should print `OK:`. Then start `cursor-agent` and send one message. If the store cannot be read, a Cursor status line exits non-zero with no output, so Cursor keeps the previous text instead of showing a blank line. The header of `ctxviz snapshot` is the server-computed breakdown that Cursor's own "Context Usage" panel shows. If `snapshot` prints `no cursor-agent chats for <dir>`, there is no store for that directory yet; `chat has no checkpoint yet` means the agent has not completed a turn.
+Run `ctxviz doctor` again to confirm: the Cursor status line check should print `OK:`. Then start `cursor-agent` and send one message. If the store cannot be read, a Cursor status line exits non-zero with no output, so Cursor keeps the previous text instead of showing a blank line. The header of `ctxviz snapshot` is the server-computed breakdown that Cursor's own "Context Usage" panel shows. If `snapshot` prints `no cursor-agent chats for <dir>`, there is no store for that directory yet.
+
+### Cursor troubleshooting
+
+- **Cursor status line is blank or stale.** Run the command by hand with a Cursor-shaped sample payload (no `schema_version`, so ctxviz takes the Cursor path) and look at stderr:
+
+  ```sh
+  echo '{"session_id":"<id>","cwd":"'"$PWD"'","model":{"display_name":"Opus"},"context_window":{"used_percentage":25,"context_window_size":200000},"render_width_chars":120}' | ctxviz statusline
+  ```
+
+  Any `ctxviz statusline: ...` message on stderr is the reason it exited non-zero.
+- **`chat has no checkpoint yet`.** The chat exists but the agent has not completed a turn. Send a message and retry.
 
 ### Where ctxviz looks for Cursor chats
 
