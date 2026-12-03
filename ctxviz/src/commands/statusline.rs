@@ -182,6 +182,13 @@ pub enum RowAction {
     KeepPrevious,
 }
 
+/// Log `ctxviz statusline: <msg>` to stderr. Unlike `eprintln!`, a broken
+/// stderr is ignored instead of panicking, so the row still prints and the
+/// exit code is not 101.
+fn warn(msg: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "ctxviz statusline: {msg}");
+}
+
 /// Map a lookup result to the row. Errors are logged to stderr. A transient
 /// `Err` keeps the previous row for Cursor; for Grok, where a silent failure
 /// paints `[status line: exit N]`, it degrades to the payload-only row.
@@ -190,16 +197,16 @@ pub fn row_for(kind: SourceKind, looked_up: Result<Lookup>) -> RowAction {
         Ok(Lookup::Details(td)) => RowAction::Render(Some(td)),
         Ok(Lookup::Missing) => RowAction::Render(None),
         Ok(Lookup::Undecodable(e)) => {
-            eprintln!("ctxviz statusline: {e:#}; showing the payload-only row");
+            warn(format_args!("{e:#}; showing the payload-only row"));
             RowAction::Render(None)
         }
         Err(e) => match kind {
             SourceKind::Cursor => {
-                eprintln!("ctxviz statusline: {e:#}");
+                warn(format_args!("{e:#}"));
                 RowAction::KeepPrevious
             }
             SourceKind::Grok => {
-                eprintln!("ctxviz statusline: {e:#}; showing the payload-only row");
+                warn(format_args!("{e:#}; showing the payload-only row"));
                 RowAction::Render(None)
             }
         },
@@ -258,7 +265,7 @@ pub fn run(args: Args) -> Result<i32> {
     let payload = StatusPayload::parse(&input).context("status line payload is not JSON")?;
 
     let env_source = parse_source_env(std::env::var(SOURCE_ENV).ok().as_deref()).unwrap_or_else(|e| {
-        eprintln!("ctxviz statusline: {e:#}; ignoring it");
+        warn(format_args!("{e:#}; ignoring it"));
         None
     });
     let kind = detect_source(args.source.map(SourceKind::from), env_source, &payload);
@@ -303,7 +310,7 @@ pub fn run(args: Args) -> Result<i32> {
         (Some(s), Some(path)) => match catch_unwind(AssertUnwindSafe(|| timeline_extras(s, path, &usage))) {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => {
-                eprintln!("ctxviz statusline: timeline: {e:#}");
+                warn(format_args!("timeline: {e:#}"));
                 (Trend::default(), None)
             }
             Err(_) => (Trend::default(), None),
@@ -382,7 +389,7 @@ fn after_render(change: Option<BandChange>) {
     let Some(BandChange { band, mut timeline, cache }) = change else { return };
     timeline.last_notified_band = Some(band.as_u8());
     if let Err(e) = timeline.save(&cache) {
-        eprintln!("ctxviz statusline: {e:#}");
+        warn(format_args!("{e:#}"));
         return;
     }
     if let Ok(k) = kitty::detect() {
