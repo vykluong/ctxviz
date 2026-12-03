@@ -139,6 +139,9 @@ pub const MAX_META_JSON_BYTES: u64 = 64 * 1024;
 /// At most this many `workspacePaths` entries are kept.
 const MAX_WORKSPACE_PATHS: usize = 16;
 
+/// How far ahead of the local clock an `updatedAtMs` may be and still count.
+pub const MAX_FUTURE_SKEW_MS: u64 = 5_000;
+
 /// What selection uses from a session's `meta.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionMeta {
@@ -152,15 +155,18 @@ pub struct SessionMeta {
 /// non-regular, oversized, or unparsable file gives `None`; a field of the
 /// wrong type is left out; a workspace path that is empty, relative, or holds
 /// a control character is dropped, and at most [`MAX_WORKSPACE_PATHS`] are
-/// kept. An `updatedAtMs` in the future (a skewed clock or a crafted file) is
-/// dropped, not clamped to now: clamping would rank the session as written
-/// "just now" on every run and pin it to the top. Selection then falls back
-/// to the file times.
+/// kept. An `updatedAtMs` more than [`MAX_FUTURE_SKEW_MS`] in the future (a
+/// skewed clock or a crafted file) is dropped, not clamped to now: clamping
+/// would rank the session as written "just now" on every run and pin it to
+/// the top. Selection then falls back to the file times. A stamp within the
+/// tolerance is kept, so a writer whose clock runs slightly ahead does not
+/// lose a fresh stamp.
 pub fn read_session_meta(session_dir: &Path) -> Option<SessionMeta> {
     let buf = read_sidecar(session_dir, META_JSON, MAX_META_JSON_BYTES)?;
     let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64;
-    let updated_at_ms = v.get("updatedAtMs").and_then(|t| t.as_u64()).filter(|&t| t <= now_ms);
+    let updated_at_ms =
+        v.get("updatedAtMs").and_then(|t| t.as_u64()).filter(|&t| t <= now_ms.saturating_add(MAX_FUTURE_SKEW_MS));
     let workspace_paths = v
         .get("workspacePaths")
         .and_then(|p| p.as_array())
@@ -755,9 +761,12 @@ mod tests {
         let paths: Vec<String> = (0..100).map(|i| format!("/w/{i}")).collect();
         let m = read(&serde_json::json!({"updatedAtMs": u64::MAX, "workspacePaths": paths}).to_string()).unwrap();
         assert_eq!((m.updated_at_ms, m.workspace_paths.len()), (None, MAX_WORKSPACE_PATHS));
-        // Any future stamp is dropped, even one only a minute ahead.
+        // A stamp a minute ahead is dropped; one a little ahead (a writer's
+        // clock slightly fast) is kept.
         let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
         assert_eq!(read(&format!(r#"{{"updatedAtMs":{}}}"#, now_ms + 60_000)).unwrap().updated_at_ms, None);
+        let ahead = now_ms + 2_000;
+        assert_eq!(read(&format!(r#"{{"updatedAtMs":{ahead}}}"#)).unwrap().updated_at_ms, Some(ahead));
         // Oversized: ignored even though it is valid JSON.
         let big = format!(r#"{{"workspacePaths":["/w"],"pad":"{}"}}"#, "x".repeat(MAX_META_JSON_BYTES as usize));
         assert_eq!(read(&big), None);

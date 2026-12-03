@@ -278,6 +278,34 @@ fn cwd_with_source_grok_applies_the_workspace() {
 }
 
 #[test]
+fn grok_only_user_gets_one_general_latest_hint() {
+    // No ~/.cursor at all: the error does not talk about Cursor chats.
+    let (h, g, _) = Home::new("select-grok-only", true, false);
+    assert!(!h.home.join(".cursor").exists());
+    let other = h.home.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    for extra in [&[][..], &["--source", "grok"]] {
+        let mut args = vec!["--cwd", other.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let err = h.snapshot(&args, &[]).unwrap_err();
+        assert!(err.contains("no Grok session for workspace") && !err.contains("cursor-agent"), "{extra:?}: {err}");
+        assert_eq!(err.matches("--latest").count(), 1, "{extra:?}: {err}");
+        assert!(err.contains("pass --latest for the newest session of any workspace"), "{err}");
+    }
+    // --source cursor still reports the missing Cursor chats, with its own hint.
+    let err = h.snapshot(&["--cwd", other.to_str().unwrap(), "--source", "cursor"], &[]).unwrap_err();
+    assert!(err.contains("no cursor-agent chats for") && !err.contains("Grok"), "{err}");
+    assert_eq!(err.matches("--latest").count(), 1, "{err}");
+    // A very long nearest workspace is cut in the hint.
+    let deep = other.join("d".repeat(300)).join("project");
+    write_grok_meta(g.as_ref().unwrap(), &grok_meta(GROK, &deep, None));
+    let err = h.snapshot(&["--cwd", other.to_str().unwrap()], &[]).unwrap_err();
+    assert!(err.contains("1 Grok session is in a parent or subdirectory") && err.contains("..."), "{err}");
+    assert!(!err.contains(&"d".repeat(300)) && err.contains("d/project; cd there"), "{err}");
+    assert_eq!(err.matches("--latest").count(), 1, "{err}");
+}
+
+#[test]
 fn chat_id_wins_over_a_same_named_local_folder() {
     let (h, g, c) = Home::new("select-chat-folder", true, true);
     // Folders named like the ids in the cwd, without a session database.

@@ -96,7 +96,11 @@ struct Candidate {
 ///   a parent or child, as in the Cursor CLI's own layout. When nothing
 ///   matches, the error names the workspace and suggests `--latest`, and
 ///   says how many Grok sessions belong to a parent or subdirectory of it
-///   (and the nearest such dir).
+///   (and the nearest such dir, cut to [`MAX_HINT_PATH_CHARS`]). The error
+///   suggests `--latest` exactly once: through the Cursor message when it is
+///   given, else as a general hint. The Cursor message is left out when a
+///   Grok home exists, Cursor was not asked for, and the Cursor chats dir
+///   does not exist.
 ///
 /// `source` limits every case to that source. Ranking: for Grok the latest
 /// of `updatedAtMs` and the file times (see [`grok_rank_time`]), for Cursor
@@ -142,11 +146,15 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
                     path: p,
                     grok: false,
                 }));
-                cursor_suggests_latest = ws.is_some();
-                cursor_msg = Some(match &ws {
-                    Some(_) => store::no_workspace_chats(&chats, sel.cwd),
-                    None => format!("no cursor-agent chats in {}", chats.display()),
-                });
+                // A Grok user without a Cursor chats dir does not use Cursor:
+                // leave the Cursor message out, so the general hint is given.
+                if chats.is_dir() || cursor_fatal {
+                    cursor_suggests_latest = ws.is_some();
+                    cursor_msg = Some(match &ws {
+                        Some(_) => store::no_workspace_chats(&chats, sel.cwd),
+                        None => format!("no cursor-agent chats in {}", chats.display()),
+                    });
+                }
             }
             Err(e) if cursor_fatal => return Err(e),
             Err(e) => cursor_msg = Some(format!("Cursor: {e:#}")),
@@ -171,7 +179,7 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
         format!(
             "{n} Grok session{} in a parent or subdirectory of the workspace, nearest {}; cd there or pass --cwd",
             if n == 1 { " is" } else { "s are" },
-            text::sanitize_single_line(&dir.to_string_lossy())
+            elide_middle(&text::sanitize_single_line(&dir.to_string_lossy()), MAX_HINT_PATH_CHARS)
         )
     });
     let mut parts: Vec<String> = [grok_msg, nearby_msg, cursor_msg].into_iter().flatten().collect();
@@ -179,6 +187,27 @@ pub fn select_session(sel: &Selection<'_>) -> anyhow::Result<PathBuf> {
         parts.push("pass --latest for the newest session of any workspace".into());
     }
     anyhow::bail!("{}", parts.join("; "))
+}
+
+/// The nearest-workspace path in the "nothing found" error is cut to this
+/// many characters (a recorded path is untrusted and unbounded).
+const MAX_HINT_PATH_CHARS: usize = 240;
+
+/// `s` when it has at most `max` characters; otherwise its head and tail
+/// around `...`, `max` characters in all (the tail, which names the dir, is
+/// the longer part).
+fn elide_middle(s: &str, max: usize) -> String {
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_owned();
+    }
+    let room = max.saturating_sub(3);
+    let head = room / 3;
+    let tail = room - head;
+    let mut out: String = s.chars().take(head).collect();
+    out.push_str("...");
+    out.extend(s.chars().skip(n - tail));
+    out
 }
 
 /// The `--chat` case of [`select_session`].
@@ -400,5 +429,22 @@ impl ThemeArgs {
             self.theme_file.as_deref(),
             probe,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elide_middle_bounds_the_length() {
+        assert_eq!(elide_middle("/a/b", MAX_HINT_PATH_CHARS), "/a/b");
+        let long = format!("/w/{}/project", "x".repeat(500));
+        let short = elide_middle(&long, MAX_HINT_PATH_CHARS);
+        assert_eq!(short.chars().count(), MAX_HINT_PATH_CHARS);
+        assert!(short.starts_with("/w/x") && short.ends_with("x/project") && short.contains("..."), "{short}");
+        // Characters, not bytes: no split inside a multibyte character.
+        let wide = "\u{e9}".repeat(300);
+        assert_eq!(elide_middle(&wide, 10).chars().count(), 10);
     }
 }
