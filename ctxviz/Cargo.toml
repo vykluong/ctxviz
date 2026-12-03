@@ -23,6 +23,7 @@ ratatui = "0.30"
 crossterm = "0.29"
 md5 = "0.8"
 terminal-colorsaurus = "1.0.3"
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "serde"] }
 
 [profile.release]
 lto = "thin"

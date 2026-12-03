@@ -1,12 +1,14 @@
 //! `ctxviz doctor`: setup checks (dirs, status line wiring, `current.json`),
 //! then store diagnostics and a field dump of the latest root, so `schema.rs`
-//! can be remapped if Cursor renumbers fields. Read-only. Exits 1 only when a
-//! WARN line was printed.
+//! can be remapped if Cursor renumbers fields. A Grok section follows the
+//! Cursor checks. Read-only, and creates nothing. Exits 1 only when a WARN
+//! line was printed.
 
 use super::StoreArgs;
 use crate::build_info;
 use crate::model::breakdown;
 use crate::session::{self, CurrentSession, CTXVIZ_STATE_DIR_ENV};
+use crate::source::grok::{self, GrokDirSource};
 use crate::source::SessionStore;
 use crate::store::{self, CursorDirSource};
 use crate::text::sanitize_single_line;
@@ -31,7 +33,7 @@ pub struct Args {
 pub fn run(args: Args) -> anyhow::Result<i32> {
     let mut out = std::io::stdout().lock();
     // Before the store lookup, so a failed one still shows where it looked.
-    let mut warns = setup_report(&mut out, &Setup::from_process())?;
+    let mut warns = full_setup_report(&mut out, &Setup::from_process(), &GrokSetup::from_process())?;
     match args.store.resolve() {
         Ok(path) => {
             writeln!(out)?;
@@ -87,6 +89,8 @@ impl Setup {
 struct Lines<'a> {
     out: &'a mut dyn Write,
     warns: usize,
+    /// Report a missing Cursor setup as INFO: Grok is the configured agent.
+    cursor_optional: bool,
 }
 
 impl Lines<'_> {
@@ -105,6 +109,15 @@ impl Lines<'_> {
     fn warn(&mut self, s: &str) -> std::io::Result<()> {
         self.warns += 1;
         self.line(&format!("WARN: {s}"))
+    }
+
+    /// A missing piece of the Cursor setup: WARN, or INFO when only Grok is set up.
+    fn missing(&mut self, s: &str) -> std::io::Result<()> {
+        if self.cursor_optional {
+            self.info(s)
+        } else {
+            self.warn(s)
+        }
     }
 }
 
@@ -163,7 +176,25 @@ fn canon(p: &Path) -> PathBuf {
 /// wiring, other candidate dirs, chats, `current.json`, stale temp files, and
 /// Kitty. Read-only. Returns how many WARN lines were written.
 pub fn setup_report(out: &mut impl Write, s: &Setup) -> anyhow::Result<usize> {
-    let mut l = Lines { out, warns: 0 };
+    let mut l = Lines { out, warns: 0, cursor_optional: false };
+    cursor_report(&mut l, s)?;
+    Ok(l.warns)
+}
+
+/// [`setup_report`] followed by the Grok section. A missing Cursor setup is
+/// INFO when Grok's status line runs this binary and Cursor's does not.
+pub fn full_setup_report(out: &mut impl Write, s: &Setup, g: &GrokSetup) -> anyhow::Result<usize> {
+    let grok_home = g.home.as_ref().ok().map(|(d, _)| d.as_path());
+    let grok_ok = grok_home.is_some_and(|h| matches!(grok_status_line(&grok_config(h), s, g), GrokLine::RunsThis));
+    let cursor_ok = s.cursor.as_ref().is_ok_and(|(d, _)| cursor_runs_this(s, d));
+    let mut l = Lines { out, warns: 0, cursor_optional: grok_ok && !cursor_ok };
+    cursor_report(&mut l, s)?;
+    writeln!(l.out)?;
+    grok_report(&mut l, s, g)?;
+    Ok(l.warns)
+}
+
+fn cursor_report(l: &mut Lines, s: &Setup) -> std::io::Result<()> {
     l.line(&format!("ctxviz {} ({})", build_info::VERSION, build_info::BUILD))?;
     for (k, v) in &s.vars {
         let v = v.as_ref().map_or_else(|| "-".into(), |v| v.to_string_lossy().into_owned());
@@ -174,28 +205,36 @@ pub fn setup_report(out: &mut impl Write, s: &Setup) -> anyhow::Result<usize> {
         Ok((dir, source)) => {
             l.line(&format!("cursor dir: {} (from {source})", dir.display()))?;
             if !dir.is_dir() {
-                l.warn(&format!("cursor dir {} is not a directory", dir.display()))?;
+                l.missing(&format!("cursor dir {} is not a directory", dir.display()))?;
             }
             Some(dir.as_path())
         }
         Err(e) => {
-            l.warn(&format!("no cursor dir: {e:#}"))?;
+            l.missing(&format!("no cursor dir: {e:#}"))?;
             None
         }
     };
     if let Some(dir) = cursor {
-        status_line(&mut l, s, dir)?;
-        other_candidates(&mut l, s, dir)?;
-        chats(&mut l, s, &dir.join("chats"))?;
+        status_line(l, s, dir)?;
+        other_candidates(l, s, dir)?;
+        chats(l, s, &dir.join("chats"))?;
     }
-    state(&mut l, s, cursor)?;
+    state(l, s, cursor)?;
 
     if s.in_kitty {
-        l.ok("KITTY_LISTEN_ON set")?;
+        l.ok("KITTY_LISTEN_ON set")
     } else {
-        l.info("not in Kitty (ctxviz open unavailable)")?;
+        l.info("not in Kitty (ctxviz open unavailable)")
     }
-    Ok(l.warns)
+}
+
+/// The resolved dir's `cli-config.json` status line runs this binary.
+fn cursor_runs_this(s: &Setup, dir: &Path) -> bool {
+    let CliConfig::StatusLine(sl) = cli_config(dir) else { return false };
+    let command = sl.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    let prog = command.split_whitespace().next().map(Path::new);
+    sl.get("type").and_then(|t| t.as_str()) == Some("command")
+        && prog.is_some_and(|p| p.is_file() && s.exe.as_deref().is_some_and(|e| canon(p) == canon(e)))
 }
 
 /// The resolved dir's `cli-config.json` runs this binary as its status line.
@@ -204,14 +243,14 @@ fn status_line(l: &mut Lines, s: &Setup, dir: &Path) -> std::io::Result<()> {
     let p = path.display();
     let sl = match cli_config(dir) {
         CliConfig::Missing => {
-            return l.warn(&format!(
+            return l.missing(&format!(
                 "{p} is missing, so no statusLine: the Cursor CLI has not used this dir, or it is the wrong dir"
             ));
         }
         CliConfig::Unreadable => return l.warn(&format!("{p} is unreadable or over 1 MiB")),
         CliConfig::Unparsable => return l.warn(&format!("{p} is not a JSON object")),
         CliConfig::NoStatusLine => {
-            l.warn(&format!("{p} has no statusLine; add:"))?;
+            l.missing(&format!("{p} has no statusLine; add:"))?;
             let exe = s.exe.as_deref().map_or_else(|| "ctxviz".into(), |e| e.display().to_string());
             let block = serde_json::json!({
                 "statusLine": { "type": "command", "command": format!("{exe} statusline"), "padding": 2 }
@@ -289,7 +328,7 @@ fn other_candidates(l: &mut Lines, s: &Setup, dir: &Path) -> std::io::Result<()>
 /// Projects and stores under the chats dir (a two-level walk).
 fn chats(l: &mut Lines, s: &Setup, chats: &Path) -> std::io::Result<()> {
     let Ok(entries) = std::fs::read_dir(chats) else {
-        return l.warn(&format!("chats dir {} is missing", chats.display()));
+        return l.missing(&format!("chats dir {} is missing", chats.display()));
     };
     let projects: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
     let stores: Vec<PathBuf> = projects
@@ -372,6 +411,336 @@ fn stale_tmp_files(dir: &Path, now: SystemTime) -> usize {
             m.modified().ok().and_then(|t| now.duration_since(t).ok()).is_some_and(|a| a > session::TMP_STALE_AFTER)
         })
         .count()
+}
+
+/// Everything the Grok section reads from the process, beyond [`Setup`].
+pub struct GrokSetup {
+    /// The resolved Grok home and which variable chose it.
+    pub home: anyhow::Result<(PathBuf, GrokDirSource)>,
+    /// `$PATH`, to resolve a bare status line command.
+    pub path: Option<OsString>,
+    /// The user's home, for a `~/` status line command.
+    pub user_home: Option<PathBuf>,
+    /// The variables that pick the Grok home, as seen.
+    pub vars: Vec<(&'static str, Option<OsString>)>,
+}
+
+impl GrokSetup {
+    pub fn from_process() -> GrokSetup {
+        GrokSetup {
+            home: grok::try_grok_dir_with_source(),
+            path: std::env::var_os("PATH"),
+            user_home: store::home().ok(),
+            vars: [grok::CTXVIZ_GROK_DIR_ENV, grok::GROK_HOME_ENV].map(|k| (k, std::env::var_os(k))).to_vec(),
+        }
+    }
+}
+
+/// What `<grok home>/config.toml` holds. It is untrusted input: only a
+/// regular file (a symlink to one is allowed, as dotfile managers use them)
+/// of at most [`session::MAX_STATE_BYTES`] is read.
+enum GrokConfig {
+    Missing,
+    NotAFile,
+    /// Over the size cap or unreadable.
+    Unreadable,
+    /// The first line of the parse error.
+    Invalid(String),
+    Parsed(toml::Table),
+}
+
+fn grok_config(home: &Path) -> GrokConfig {
+    let path = home.join("config.toml");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        // A dangling symlink exists but does not resolve.
+        let exists = std::fs::symlink_metadata(&path).is_ok();
+        return if exists { GrokConfig::NotAFile } else { GrokConfig::Missing };
+    };
+    if !meta.is_file() {
+        return GrokConfig::NotAFile;
+    }
+    if meta.len() > session::MAX_STATE_BYTES {
+        return GrokConfig::Unreadable;
+    }
+    let Some(bytes) = session::read_capped(&path) else { return GrokConfig::Unreadable };
+    let Ok(text) = String::from_utf8(bytes) else { return GrokConfig::Invalid("not UTF-8".into()) };
+    match toml::from_str::<toml::Table>(&text) {
+        Ok(t) => GrokConfig::Parsed(t),
+        // The message quotes the offending line: keep only its first line.
+        Err(e) => GrokConfig::Invalid(e.to_string().lines().next().unwrap_or("parse error").trim().to_string()),
+    }
+}
+
+/// What `[ui.status_line]` in a parsed `config.toml` runs.
+enum GrokLine {
+    /// `config.toml` is missing or unusable.
+    NoConfig,
+    Absent,
+    NotATable,
+    /// A `type` other than `"command"`: `disabled` (also when unset), `builtin`, ...
+    NotCommand(String),
+    /// `type` is not a string.
+    BadType,
+    NoCommand,
+    /// A program doctor cannot resolve without a shell (variables, quoting).
+    Unresolved(String),
+    /// The program is not an existing file, or a bare name not on `PATH`.
+    NotFound(String),
+    RunsThis,
+    /// This binary, without the `statusline` subcommand.
+    NoSubcommand(String),
+    /// Another file named `ctxviz`.
+    OtherCtxviz(PathBuf),
+    /// A wrapper script or another program.
+    Other(String),
+    ExeUnknown(PathBuf),
+}
+
+/// The program of a shell command line and the rest, when it can be told
+/// without a shell: one plain word, or a single- or double-quoted one with no
+/// escapes or variables inside.
+fn split_command(cmd: &str) -> Option<(&str, &str)> {
+    let t = cmd.trim_start();
+    for q in ['\'', '"'] {
+        if let Some(r) = t.strip_prefix(q) {
+            let end = r.find(q)?;
+            let word = &r[..end];
+            return (q == '\'' || !word.contains(['\\', '$', '`'])).then_some((word, &r[end + 1..]));
+        }
+    }
+    let end = t.find(char::is_whitespace).unwrap_or(t.len());
+    let word = &t[..end];
+    let special = ['\\', '$', '`', '\'', '"', '|', ';', '&', '<', '>', '(', ')', '*', '?', '{'];
+    (!word.is_empty() && !word.contains(special)).then_some((word, &t[end..]))
+}
+
+/// `prog` as a file: `~/` expanded, a bare name looked up on `PATH`.
+fn resolve_prog(prog: &str, g: &GrokSetup) -> Option<PathBuf> {
+    if let Some(rest) = prog.strip_prefix("~/") {
+        return g.user_home.as_ref().map(|h| h.join(rest)).filter(|p| p.is_file());
+    }
+    if prog.contains('/') {
+        return Some(PathBuf::from(prog)).filter(|p| p.is_file());
+    }
+    std::env::split_paths(g.path.as_deref()?).map(|d| d.join(prog)).find(|p| p.is_absolute() && p.is_file())
+}
+
+fn grok_status_line(cfg: &GrokConfig, s: &Setup, g: &GrokSetup) -> GrokLine {
+    let GrokConfig::Parsed(t) = cfg else { return GrokLine::NoConfig };
+    let Some(sl) = t.get("ui").and_then(|ui| ui.as_table()).and_then(|ui| ui.get("status_line")) else {
+        return match t.get("ui") {
+            Some(ui) if !ui.is_table() => GrokLine::NotATable,
+            _ => GrokLine::Absent,
+        };
+    };
+    let Some(sl) = sl.as_table() else { return GrokLine::NotATable };
+    let kind = match sl.get("type") {
+        None => "disabled",
+        Some(toml::Value::String(k)) => k.as_str(),
+        Some(_) => return GrokLine::BadType,
+    };
+    if kind != "command" {
+        return GrokLine::NotCommand(kind.to_string());
+    }
+    let command = sl.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    if command.trim().is_empty() {
+        return GrokLine::NoCommand;
+    }
+    let Some((prog, rest)) = split_command(command) else { return GrokLine::Unresolved(command.to_string()) };
+    if prog == "~" || (prog.starts_with('~') && !prog.starts_with("~/")) {
+        return GrokLine::Unresolved(command.to_string());
+    }
+    let Some(path) = resolve_prog(prog, g) else { return GrokLine::NotFound(prog.to_string()) };
+    let Some(exe) = s.exe.as_deref() else { return GrokLine::ExeUnknown(path) };
+    if canon(&path) == canon(exe) {
+        return if rest.split_whitespace().next() == Some("statusline") {
+            GrokLine::RunsThis
+        } else {
+            GrokLine::NoSubcommand(command.to_string())
+        };
+    }
+    if path.file_name().is_some_and(|n| n == "ctxviz") {
+        return GrokLine::OtherCtxviz(path);
+    }
+    GrokLine::Other(command.to_string())
+}
+
+/// A config-supplied string for display: quoted (escaping controls) and
+/// capped; [`Lines`] sanitizes the whole line on top of this.
+fn quoted(s: &str) -> String {
+    const MAX: usize = 200;
+    if s.chars().count() > MAX {
+        format!("{:?}...", s.chars().take(MAX).collect::<String>())
+    } else {
+        format!("{s:?}")
+    }
+}
+
+/// `s` as a TOML basic string.
+fn toml_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// The Grok section: home, `config.toml` and its `[ui.status_line]`,
+/// sessions, and whether `current.json` was written for Grok. Missing pieces
+/// are INFO; only a Grok setup that exists but is broken WARNs.
+fn grok_report(l: &mut Lines, s: &Setup, g: &GrokSetup) -> std::io::Result<()> {
+    for (k, v) in &g.vars {
+        let v = v.as_ref().map_or_else(|| "-".into(), |v| v.to_string_lossy().into_owned());
+        l.line(&format!("{k}: {v}"))?;
+    }
+    let home = match &g.home {
+        Ok((dir, source)) => {
+            l.line(&format!("grok home: {} (from {source})", dir.display()))?;
+            Some(dir.as_path())
+        }
+        Err(e) => {
+            l.info(&format!("no grok home: {e:#}"))?;
+            None
+        }
+    };
+    if let Some(home) = home.filter(|h| h.is_dir()) {
+        grok_config_report(l, s, g, home)?;
+        grok_sessions(l, s, &home.join("sessions"))?;
+    } else if let Some(home) = home {
+        l.info(&format!("grok home {} does not exist: Grok has not run with this home", home.display()))?;
+    }
+    grok_current(l, s, home)
+}
+
+fn grok_config_report(l: &mut Lines, s: &Setup, g: &GrokSetup, home: &Path) -> std::io::Result<()> {
+    let path = home.join("config.toml");
+    let p = path.display();
+    let cfg = grok_config(home);
+    match &cfg {
+        GrokConfig::Missing => l.info(&format!("{p} is missing, so no [ui.status_line]"))?,
+        GrokConfig::NotAFile => return l.warn(&format!("{p} is not a regular file")),
+        GrokConfig::Unreadable => return l.warn(&format!("{p} is unreadable or over 1 MiB")),
+        GrokConfig::Invalid(e) => return l.warn(&format!("{p} is not valid TOML: {e}")),
+        GrokConfig::Parsed(_) => l.line(&format!("grok config: {p}"))?,
+    }
+    let sl = "[ui.status_line]";
+    let restart = |l: &mut Lines| l.info(&format!("Grok reads {sl} only at startup: restart grok after editing {p}"));
+    match grok_status_line(&cfg, s, g) {
+        GrokLine::NoConfig | GrokLine::Absent => {
+            if matches!(cfg, GrokConfig::Parsed(_)) {
+                l.info(&format!("{p} has no {sl}"))?;
+            }
+            let exe = s.exe.as_deref().map_or_else(|| "ctxviz".into(), |e| e.display().to_string());
+            l.line(&format!("  to show ctxviz in Grok, add to {p}:"))?;
+            l.line(&format!("  {sl}"))?;
+            l.line("  type = \"command\"")?;
+            l.line(&format!("  command = {}", toml_string(&format!("{exe} statusline"))))?;
+            return Ok(());
+        }
+        GrokLine::NotATable => l.warn(&format!("{sl} in {p} is not a table"))?,
+        GrokLine::BadType => l.warn(&format!("{sl} type in {p} is not a string"))?,
+        GrokLine::NotCommand(k) => match k.as_str() {
+            "disabled" | "off" | "none" | "hidden" | "builtin" => {
+                l.info(&format!("{sl} type in {p} is {}, so Grok does not run ctxviz", quoted(&k)))?
+            }
+            _ => l.warn(&format!("{sl} type in {p} is {}, expected \"command\"", quoted(&k)))?,
+        },
+        GrokLine::NoCommand => l.warn(&format!("{sl} command in {p} is empty"))?,
+        GrokLine::Unresolved(c) => {
+            l.info(&format!("{sl} in {p} runs {}; doctor cannot resolve its program without a shell", quoted(&c)))?
+        }
+        GrokLine::NotFound(prog) => {
+            l.warn(&format!("{sl} command {} in {p} is not an existing file or on PATH", quoted(&prog)))?
+        }
+        GrokLine::RunsThis => l.ok(&format!("{sl} in {p} runs this binary"))?,
+        GrokLine::NoSubcommand(c) => {
+            l.warn(&format!("{sl} in {p} runs this binary as {}, without the statusline subcommand", quoted(&c)))?
+        }
+        GrokLine::OtherCtxviz(path) => {
+            let exe = s.exe.as_deref().map(|e| e.display().to_string()).unwrap_or_default();
+            l.warn(&format!("{sl} in {p} runs {}, not this binary {exe}", path.display()))?
+        }
+        GrokLine::Other(c) => l.info(&format!(
+            "{sl} in {p} runs {}, not this binary directly (a wrapper script or another program)",
+            quoted(&c)
+        ))?,
+        GrokLine::ExeUnknown(path) => {
+            l.info(&format!("{sl} in {p} runs {}; this binary's path is unknown", path.display()))?
+        }
+    }
+    restart(l)
+}
+
+/// Most entries the session walk looks at, so a huge or hostile tree stays cheap.
+const MAX_SESSION_SCAN: usize = 10_000;
+
+/// Session dirs at `sessions/<encoded cwd>/<id>/` (the shell route). Counts
+/// and stat times only; symlinks are not followed and nothing is read.
+fn grok_sessions(l: &mut Lines, s: &Setup, dir: &Path) -> std::io::Result<()> {
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let mtime = |p: &Path| std::fs::symlink_metadata(p).ok().and_then(|m| m.modified().ok());
+    if !is_dir(dir) {
+        return l.info(&format!(
+            "no grok sessions dir {}: no shell-route session yet (daemon-route sessions live elsewhere)",
+            dir.display()
+        ));
+    }
+    let mut budget = MAX_SESSION_SCAN;
+    let mut take = |rd: std::fs::ReadDir| -> Vec<PathBuf> {
+        let v: Vec<PathBuf> = rd.flatten().take(budget).map(|e| e.path()).collect();
+        budget -= v.len();
+        v
+    };
+    let projects: Vec<PathBuf> = std::fs::read_dir(dir).map(&mut take).unwrap_or_default();
+    let projects: Vec<PathBuf> = projects.into_iter().filter(|p| is_dir(p)).collect();
+    let mut sessions = Vec::new();
+    for p in &projects {
+        if let Ok(rd) = std::fs::read_dir(p) {
+            sessions.extend(take(rd).into_iter().filter(|p| is_dir(p)));
+        }
+    }
+    let capped = if budget == 0 { ", scan capped" } else { "" };
+    let summary = format!(
+        "grok sessions dir: {} ({} projects, {} sessions{capped}",
+        dir.display(),
+        projects.len(),
+        sessions.len()
+    );
+    if sessions.is_empty() {
+        return l.info(&format!("{summary})"));
+    }
+    // A session dir's own time, or its newest direct entry's.
+    let newest = sessions
+        .iter()
+        .filter_map(|d| {
+            let inner = std::fs::read_dir(d).ok()?.flatten().take(64).filter_map(|e| mtime(&e.path())).max();
+            mtime(d).into_iter().chain(inner).max()
+        })
+        .max();
+    match newest {
+        Some(t) => l.ok(&format!("{summary}, newest written {})", age(s.now, t))),
+        None => l.ok(&format!("{summary})")),
+    }
+}
+
+/// Which source `current.json` was last written for.
+fn grok_current(l: &mut Lines, s: &Setup, home: Option<&Path>) -> std::io::Result<()> {
+    let Some(cur) = s.state_dir.as_deref().ok().and_then(current_in) else {
+        return l.info("current.json names no source yet: the status line has not run with this state dir");
+    };
+    match cur.source.as_deref() {
+        Some("grok") => {
+            l.ok("current.json source: grok")?;
+            if let (Some(rec), Some(here)) = (&cur.grok_dir, home) {
+                if canon(rec) != canon(here) {
+                    l.warn(&format!(
+                        "current.json was written for grok home {r}, not {}; export CTXVIZ_GROK_DIR={r}",
+                        here.display(),
+                        r = rec.display()
+                    ))?;
+                }
+            }
+            Ok(())
+        }
+        None => l.info("current.json source: cursor (the status line last ran for the Cursor CLI)"),
+        Some(other) => l.info(&format!("current.json source: {}", quoted(other))),
+    }
 }
 
 /// One-line, control-free rendering of a store-derived value.
