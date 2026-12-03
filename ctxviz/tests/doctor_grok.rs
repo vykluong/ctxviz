@@ -44,7 +44,8 @@ fn doctor(home: &Path, env: &[(&str, &std::ffi::OsStr)]) -> (i32, String) {
 fn grok_section(text: &str) -> String {
     let start = text.find("\nCTXVIZ_GROK_DIR: ").expect(text) + 1;
     let rest = &text[start..];
-    let end = rest.find("INFO: no store:").unwrap_or(rest.len());
+    // The section ends where the store report starts (or says there is none).
+    let end = ["INFO: no store:", "\nstore: "].iter().filter_map(|m| rest.find(m)).min().unwrap_or(rest.len());
     rest[..end].to_string()
 }
 
@@ -357,11 +358,17 @@ fn sessions_and_current_json_source() {
     let (root, home) = home("doctor-grok-sessions");
     cursor_configured(&home);
     grok_config(&home, &status_line(&format!("{BIN} statusline")));
-    let sessions = home.join(".grok/sessions");
-    std::fs::create_dir_all(sessions.join("%2Fproj/s1")).unwrap();
-    std::fs::create_dir_all(sessions.join("%2Fproj/s2")).unwrap();
-    std::fs::write(sessions.join("%2Fproj/stray.txt"), b"").unwrap();
-    std::fs::create_dir_all(sessions.join("%2Fother")).unwrap();
+    // Sessions live in agent-host/sessions/<id>/ with a session.sqlite; a
+    // dir without one and a stray file are not sessions.
+    let sessions = home.join(".grok/agent-host/sessions");
+    for id in ["s1", "s2"] {
+        std::fs::create_dir_all(sessions.join(id)).unwrap();
+        std::fs::write(sessions.join(id).join("session.sqlite"), b"").unwrap();
+    }
+    std::fs::create_dir_all(sessions.join("no-db")).unwrap();
+    std::fs::write(sessions.join("stray.txt"), b"").unwrap();
+    // <grok home>/sessions holds prompt history per workspace, not sessions.
+    std::fs::create_dir_all(home.join(".grok/sessions/%2Fproj/s3")).unwrap();
     let state = root.join("state");
     std::fs::create_dir_all(&state).unwrap();
     let grok_dir = home.join(".grok");
@@ -370,7 +377,10 @@ fn sessions_and_current_json_source() {
     let env = [("CTXVIZ_STATE_DIR", state.as_os_str())];
     let (_, text) = doctor(&home, &env);
     let g = grok_section(&text);
-    assert!(g.contains("OK: grok sessions dir:") && g.contains("(2 projects, 2 sessions, newest written"), "{g}");
+    assert!(
+        g.contains("OK: grok sessions dir:") && g.contains("agent-host/sessions (2 sessions, newest written"),
+        "{g}"
+    );
     assert!(g.contains("OK: current.json source: grok"), "{g}");
     assert_eq!(warns(&g), 0, "{g}");
 

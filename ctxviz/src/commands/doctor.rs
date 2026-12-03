@@ -632,7 +632,7 @@ fn grok_report(l: &mut Lines, s: &Setup, g: &GrokSetup) -> std::io::Result<()> {
     };
     if let Some(home) = home.filter(|h| h.is_dir()) {
         grok_config_report(l, s, g, home)?;
-        grok_sessions(l, s, &home.join("sessions"))?;
+        grok_sessions(l, s, home)?;
     } else if let Some(home) = home {
         l.info(&format!("grok home {} does not exist: Grok has not run with this home", home.display()))?;
     }
@@ -698,53 +698,20 @@ fn grok_config_report(l: &mut Lines, s: &Setup, g: &GrokSetup, home: &Path) -> s
     restart(l)
 }
 
-/// Most entries the session walk looks at, so a huge or hostile tree stays cheap.
-const MAX_SESSION_SCAN: usize = 10_000;
-
-/// Session dirs at `sessions/<encoded cwd>/<id>/` (the shell route). Counts
-/// and stat times only; symlinks are not followed and nothing is read.
-fn grok_sessions(l: &mut Lines, s: &Setup, dir: &Path) -> std::io::Result<()> {
-    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    let mtime = |p: &Path| std::fs::symlink_metadata(p).ok().and_then(|m| m.modified().ok());
-    if !is_dir(dir) {
-        return l.info(&format!(
-            "no grok sessions dir {}: no shell-route session yet (daemon-route sessions live elsewhere)",
-            dir.display()
-        ));
+/// The sessions the reader sees: [`super::grok_candidates`] over
+/// [`grok::sessions_dir`] (`<grok home>/agent-host/sessions/<id>/` with a
+/// `session.sqlite`), and the newest by the time session selection ranks by.
+fn grok_sessions(l: &mut Lines, s: &Setup, home: &Path) -> std::io::Result<()> {
+    let dir = grok::sessions_dir(home);
+    if !dir.is_dir() {
+        return l.info(&format!("no grok sessions dir {}: Grok has not saved a session yet", dir.display()));
     }
-    let mut budget = MAX_SESSION_SCAN;
-    let mut take = |rd: std::fs::ReadDir| -> Vec<PathBuf> {
-        let v: Vec<PathBuf> = rd.flatten().take(budget).map(|e| e.path()).collect();
-        budget -= v.len();
-        v
-    };
-    let projects: Vec<PathBuf> = std::fs::read_dir(dir).map(&mut take).unwrap_or_default();
-    let projects: Vec<PathBuf> = projects.into_iter().filter(|p| is_dir(p)).collect();
-    let mut sessions = Vec::new();
-    for p in &projects {
-        if let Ok(rd) = std::fs::read_dir(p) {
-            sessions.extend(take(rd).into_iter().filter(|p| is_dir(p)));
-        }
-    }
-    let capped = if budget == 0 { ", scan capped" } else { "" };
-    let summary = format!(
-        "grok sessions dir: {} ({} projects, {} sessions{capped}",
-        dir.display(),
-        projects.len(),
-        sessions.len()
-    );
-    if sessions.is_empty() {
+    let scan = super::grok_candidates(home, None);
+    let summary = format!("grok sessions dir: {} ({} sessions", dir.display(), scan.total);
+    if scan.total == 0 {
         return l.info(&format!("{summary})"));
     }
-    // A session dir's own time, or its newest direct entry's.
-    let newest = sessions
-        .iter()
-        .filter_map(|d| {
-            let inner = std::fs::read_dir(d).ok()?.flatten().take(64).filter_map(|e| mtime(&e.path())).max();
-            mtime(d).into_iter().chain(inner).max()
-        })
-        .max();
-    match newest {
+    match scan.candidates.iter().filter_map(|c| c.time).max() {
         Some(t) => l.ok(&format!("{summary}, newest written {})", age(s.now, t))),
         None => l.ok(&format!("{summary})")),
     }
