@@ -51,13 +51,15 @@ pub enum SessionStore {
 impl SessionStore {
     /// Open the session store at `path`. The single open point for commands
     /// and the TUI: a file named `session.sqlite` is a Grok session, anything
-    /// else a Cursor `store.db`.
+    /// else a Cursor `store.db`, unless it only opens as a Grok session (a
+    /// renamed copy), in which case it is one.
     pub fn open(path: impl AsRef<Path>) -> Result<SessionStore> {
-        if grok::is_session_db(path.as_ref()) {
-            SessionStore::open_grok(path)
-        } else {
-            SessionStore::open_cursor(path)
+        let path = path.as_ref();
+        if grok::is_session_db(path) {
+            return SessionStore::open_grok(path);
         }
+        SessionStore::open_cursor(path)
+            .or_else(|e| SessionStore::open_grok(path).map_err(|_| e.context("not a Grok session store either")))
     }
 
     /// Open a Grok `session.sqlite` (see [`GrokStore::open`]).

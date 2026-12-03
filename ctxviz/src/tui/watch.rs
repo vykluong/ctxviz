@@ -4,7 +4,7 @@
 
 use crate::model::snapshot::{Snapshot, SnapshotOptions};
 use crate::session::CurrentSession;
-use crate::source::SessionStore;
+use crate::source::{grok, SessionStore, SourceKind};
 use crate::store::{self, WriteStamp};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -22,14 +22,32 @@ pub enum WatchEvent {
     Switched(PathBuf),
 }
 
-/// Store an unpinned TUI should show: `current.json`'s store, else the most
-/// recently written chat anywhere.
+/// Store an unpinned TUI should show: `current.json`'s store (for a Grok
+/// session without one, its id under the Grok home), else the most recently
+/// written session of any source (`CTXVIZ_SOURCE` narrows it).
 pub fn followed_store() -> Option<PathBuf> {
-    if let Some(p) = CurrentSession::read().and_then(|c| c.store).filter(|p| p.is_file()) {
-        return Some(p);
+    if let Some(cur) = CurrentSession::read() {
+        let grok_db = || {
+            let dir = cur.grok_dir.clone().or_else(|| grok::try_grok_dir().ok())?;
+            grok::session_db_in(&dir, &cur.session_id)
+        };
+        let found = match cur.store.clone().filter(|p| p.is_file()) {
+            Some(p) => Some(p),
+            None if cur.source_kind() == Some(SourceKind::Grok) => grok_db(),
+            None => None,
+        };
+        if found.is_some() {
+            return found;
+        }
     }
     let cwd = std::env::current_dir().unwrap_or_default();
-    store::find_store(None, &cwd, true).ok()
+    let source = crate::commands::statusline::parse_source_env(
+        std::env::var(crate::commands::statusline::SOURCE_ENV).ok().as_deref(),
+    )
+    .ok()
+    .flatten();
+    let sel = crate::commands::Selection { chat: None, cwd: &cwd, cwd_given: false, latest: true, source };
+    crate::commands::select_session(&sel).ok()
 }
 
 /// Spawn the watcher. `Some(store)` pins it; `None` follows `current.json`.
@@ -93,7 +111,7 @@ impl Watched {
 fn run(pinned: Option<PathBuf>, tx: Sender<WatchEvent>) {
     let follow = pinned.is_none();
     let mut cur = pinned.or_else(followed_store).map(Watched::new);
-    if cur.is_none() && tx.send(WatchEvent::Error("no chat store found (current.json empty)".into())).is_err() {
+    if cur.is_none() && tx.send(WatchEvent::Error("no session found (current.json empty)".into())).is_err() {
         return;
     }
     let mut last_follow = Instant::now();

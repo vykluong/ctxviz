@@ -14,7 +14,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_ctxviz");
 fn doctor(home: &Path, kitty: Option<&str>) -> (i32, String) {
     let mut cmd = Command::new(BIN);
     cmd.args(["doctor", "--latest"]).env("HOME", home).current_dir(home);
-    for k in ["CTXVIZ_CURSOR_DIR", "CURSOR_CONFIG_DIR", "XDG_CONFIG_HOME", "CTXVIZ_STATE_DIR", "KITTY_LISTEN_ON"] {
+    for k in [
+        "CTXVIZ_CURSOR_DIR",
+        "CURSOR_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "CTXVIZ_STATE_DIR",
+        "KITTY_LISTEN_ON",
+        "CTXVIZ_GROK_DIR",
+        "GROK_HOME",
+        "CTXVIZ_SOURCE",
+    ] {
         cmd.env_remove(k);
     }
     if let Some(k) = kitty {
@@ -86,5 +95,9 @@ fn doctor_without_a_store_is_info() {
     let (code, text) = doctor(&home, None);
     assert_eq!(code, 0, "{text}");
     assert!(text.contains("INFO: no chat has a checkpoint yet"), "{text}");
-    assert!(text.contains("INFO: no store: no cursor-agent chats in"), "{text}");
+    // Grok comes first in the --latest error since Grok is the default source.
+    assert!(
+        text.contains("INFO: no store: no Grok sessions in") && text.contains("; no cursor-agent chats in"),
+        "{text}"
+    );
 }

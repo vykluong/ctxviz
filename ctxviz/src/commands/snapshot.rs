@@ -28,7 +28,7 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     let store = SessionStore::open(args.store.resolve()?)?;
     let opts = SnapshotOptions { tree: args.json || args.depth > 0, timeline: args.json };
     let Some(snap) = Snapshot::load(&store, opts)? else {
-        eprintln!("chat has no checkpoint yet");
+        eprintln!("{} has no checkpoint yet", no_checkpoint_noun(&store));
         return Ok(1);
     };
     if args.json {
@@ -37,6 +37,14 @@ pub fn run(args: Args) -> anyhow::Result<i32> {
     }
     print!("{}{}", render_text(&snap, &text_theme(&args.theme)), render_tree(&snap, args.depth));
     Ok(0)
+}
+
+/// What to call the session in "has no checkpoint yet".
+pub fn no_checkpoint_noun(store: &SessionStore) -> &'static str {
+    match store.kind() {
+        crate::source::SourceKind::Cursor => "chat",
+        crate::source::SourceKind::Grok => "Grok session",
+    }
 }
 
 /// Theme for text output (snapshot, watch); call after `ThemeArgs::init`.
