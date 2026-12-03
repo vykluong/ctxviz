@@ -37,7 +37,7 @@ If you prefer not to pipe a script into your shell, the rustup [other installati
 git clone https://github.com/vykluong/ctxviz.git   # or git@github.com:vykluong/ctxviz.git over SSH
 cd ctxviz
 cargo install --path ctxviz --locked
-ctxviz --version        # ctxviz 0.3.0-rc.1 (<commit>)
+ctxviz --version        # ctxviz 0.3.0 (<commit>)
 ```
 
 This puts `ctxviz` in `~/.cargo/bin`. Make sure that directory is on your `PATH` (rustup adds it for you).
@@ -423,7 +423,7 @@ See [SECURITY.md](SECURITY.md) for the threat model, accepted risks, and how to 
 - **`ctxviz open: not in Kitty`.** `KITTY_LISTEN_ON` is not set in that shell. Check the `listen_on` line in `kitty.conf` and restart Kitty.
 - **The `kitty.conf` shortcut does nothing.** A background launch has no window, so its errors are invisible. Every failed `ctxviz open` appends a line to `open.log` in the state dir (`ctxviz doctor` prints the state dir). A `not in Kitty` line means the mapping lacks `--allow-remote-control`. If Kitty shows a "Failed to run background process" window instead, use the absolute path to `ctxviz` (see section 4).
 - **The TUI or `ctxviz open` cannot find the session.** Run `ctxviz doctor` from the same shell. Its `WARN:` lines name the cause, for example a shell that resolves a different Grok home than the agent (set `CTXVIZ_GROK_DIR`), no `[ui.status_line]` in `config.toml`, or a status line command that points at another binary. See [Diagnose setup and a store](#diagnose-setup-and-a-store).
-- **Not sure which build is installed.** `ctxviz --version` shows the commit it was built from: `ctxviz 0.3.0-rc.1 (<commit>)`, `(<commit>-dirty)` when the checkout had uncommitted changes, or `(unknown)` when built without git. Compare it with `git rev-parse --short=10 HEAD` in your checkout to tell whether the installed binary is the one you built; reinstall with `cargo install --path ctxviz --locked --force`.
+- **Not sure which build is installed.** `ctxviz --version` shows the commit it was built from: `ctxviz 0.3.0 (<commit>)`, `(<commit>-dirty)` when the checkout had uncommitted changes, or `(unknown)` when built without git. Compare it with `git rev-parse --short=10 HEAD` in your checkout to tell whether the installed binary is the one you built; reinstall with `cargo install --path ctxviz --locked --force`.
 - **The timeline shows more points than turns.** The Grok turns could not be matched exactly to the roots, so the timeline shows one point per model call. See [What differs for Grok](#what-differs-for-grok).
 - **Empty `session.sqlite-wal` and a `session.sqlite-shm` appeared in a closed session's dir.** ctxviz opened the store read-only, and SQLite needs both files to read a WAL-mode database, so it creates them when they are missing. They are harmless and Grok uses the same files. See [Privacy and security](#privacy-and-security).
 - **Numbers look wrong after an agent upgrade.** Run `ctxviz doctor` and compare its store report with [`docs/grok-store-format.md`](docs/grok-store-format.md).
