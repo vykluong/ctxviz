@@ -354,6 +354,23 @@ fn oversized_or_irregular_config_warns() {
 }
 
 #[test]
+fn a_huge_sessions_dir_is_scanned_up_to_the_cap() {
+    let (root, home) = home("doctor-grok-scan-cap");
+    cursor_configured(&home);
+    grok_config(&home, &status_line(&format!("{BIN} statusline")));
+    // Stray files are cheap entries: the cap counts every entry examined.
+    let sessions = home.join(".grok/agent-host/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    for i in 0..=10_000 {
+        std::fs::write(sessions.join(format!("e{i}")), b"").unwrap();
+    }
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let g = grok_section(&doctor(&home, &[("CTXVIZ_STATE_DIR", state.as_os_str())]).1);
+    assert!(g.contains("(0 sessions, first 10000 sessions examined)"), "{g}");
+}
+
+#[test]
 fn sessions_and_current_json_source() {
     let (root, home) = home("doctor-grok-sessions");
     cursor_configured(&home);

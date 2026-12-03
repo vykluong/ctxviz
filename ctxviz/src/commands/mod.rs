@@ -353,18 +353,36 @@ struct Nearby {
 struct GrokScan {
     /// Sessions of the workspace (all sessions without one).
     candidates: Vec<Candidate>,
-    /// Sessions in all.
+    /// Sessions in all (among the dirs examined).
     total: usize,
     nearby: Nearby,
+    /// The sessions dir has more than [`MAX_SESSION_SCAN`] entries; only the
+    /// first that many were examined.
+    capped: bool,
 }
+
+/// Most entries of the Grok sessions dir examined, so a huge or hostile dir
+/// stays cheap for selection and doctor. Entries come in directory order,
+/// not by time, so past the cap the newest session may be missed; no real
+/// Grok home comes near it, and `--chat` still opens any session.
+pub(crate) const MAX_SESSION_SCAN: usize = 10_000;
 
 /// Grok sessions under `grok_dir` (only those of `ws` when given), how many
 /// sessions there are in all, and which other sessions are near `ws`. A dir
-/// without `session.sqlite` is skipped.
+/// without `session.sqlite` is skipped. At most [`MAX_SESSION_SCAN`] entries
+/// are examined.
 fn grok_candidates(grok_dir: &Path, ws: Option<&Workspace>) -> GrokScan {
+    grok_candidates_capped(grok_dir, ws, MAX_SESSION_SCAN)
+}
+
+fn grok_candidates_capped(grok_dir: &Path, ws: Option<&Workspace>, cap: usize) -> GrokScan {
     let mut scan = GrokScan::default();
     let Ok(rd) = std::fs::read_dir(grok::sessions_dir(grok_dir)) else { return scan };
-    for dir in rd.filter_map(|e| e.ok()).map(|e| e.path()) {
+    for (examined, dir) in rd.filter_map(|e| e.ok()).map(|e| e.path()).enumerate() {
+        if examined == cap {
+            scan.capped = true;
+            break;
+        }
         let db = dir.join(grok::SESSION_DB);
         if !db.is_file() {
             continue;
@@ -452,5 +470,21 @@ mod tests {
         // Characters, not bytes: no split inside a multibyte character.
         let wide = "\u{e9}".repeat(300);
         assert_eq!(elide_middle(&wide, 10).chars().count(), 10);
+    }
+
+    #[test]
+    fn the_grok_session_scan_stops_at_the_cap() {
+        let home = std::env::temp_dir().join(format!("ctxviz-scan-cap-{}", std::process::id()));
+        let sessions = grok::sessions_dir(&home);
+        for i in 0..5 {
+            let dir = sessions.join(format!("s{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(grok::SESSION_DB), b"").unwrap();
+        }
+        let all = grok_candidates_capped(&home, None, 5);
+        assert_eq!((all.total, all.capped), (5, false));
+        let some = grok_candidates_capped(&home, None, 3);
+        assert_eq!((some.total, some.candidates.len(), some.capped), (3, 3, true));
+        std::fs::remove_dir_all(&home).unwrap();
     }
 }

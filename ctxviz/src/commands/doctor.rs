@@ -708,7 +708,9 @@ fn grok_sessions(l: &mut Lines, s: &Setup, home: &Path) -> std::io::Result<()> {
         return l.info(&format!("no grok sessions dir {}: Grok has not saved a session yet", dir.display()));
     }
     let scan = super::grok_candidates(home, None);
-    let summary = format!("grok sessions dir: {} ({} sessions", dir.display(), scan.total);
+    let capped =
+        if scan.capped { format!(", first {} sessions examined", super::MAX_SESSION_SCAN) } else { String::new() };
+    let summary = format!("grok sessions dir: {} ({} sessions{capped}", dir.display(), scan.total);
     if scan.total == 0 {
         return l.info(&format!("{summary})"));
     }
