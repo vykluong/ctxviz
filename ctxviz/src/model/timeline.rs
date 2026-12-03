@@ -107,6 +107,50 @@ const GROK_CACHE_TRIM_BYTES: usize = (session::MAX_STATE_BYTES as usize) / 2;
 /// The newest raw checkpoints are never collapsed or dropped: a late twin of
 /// a recent root still finds it, and the latest root stays in the cache.
 const GROK_CACHE_TAIL: usize = 8;
+/// Categories kept per cached Grok checkpoint; real roots carry about a dozen.
+const GROK_CACHE_MAX_CATEGORIES: usize = 64;
+/// Bytes kept of a cached Grok root id or category id; real ones are short.
+/// With [`GROK_CACHE_MAX_CATEGORIES`] this bounds a checkpoint to about 52 KB
+/// of JSON even when every byte is escaped, so [`GROK_CACHE_TAIL`]
+/// checkpoints always fit under [`GROK_CACHE_SOFT_BYTES`].
+const GROK_CACHE_MAX_ID_BYTES: usize = 128;
+
+thread_local! {
+    static FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Full scans (from rowid 0) started by `load_or_scan*` on this thread, for
+/// tests that check a cache is reused.
+#[doc(hidden)]
+pub fn full_scans() -> usize {
+    FULL_SCANS.with(std::cell::Cell::get)
+}
+
+fn count_full_scan() {
+    FULL_SCANS.with(|n| n.set(n.get() + 1));
+}
+
+/// `s` cut to at most `max` bytes on a char boundary.
+fn truncate_bytes(s: &mut String, max: usize) {
+    if s.len() > max {
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s.truncate(end);
+    }
+}
+
+/// Cap what a cached Grok checkpoint keeps from the store (see
+/// [`GROK_CACHE_MAX_CATEGORIES`]). A cut root id still matches by twin key
+/// in [`Timeline::has_latest_root`].
+fn cap_grok_checkpoint(cp: &mut Checkpoint) {
+    truncate_bytes(&mut cp.root_id, GROK_CACHE_MAX_ID_BYTES);
+    cp.categories.truncate(GROK_CACHE_MAX_CATEGORIES);
+    for (id, _) in &mut cp.categories {
+        truncate_bytes(id, GROK_CACHE_MAX_ID_BYTES);
+    }
+}
 
 /// State dir for caches; the same dir as [`session::state_dir`].
 pub fn state_dir() -> PathBuf {
@@ -204,8 +248,12 @@ impl Timeline {
         if need_saveable && !from_cache && !path.parent().is_some_and(session::dir_writable) {
             return Ok(None);
         }
+        if !from_cache {
+            count_full_scan();
+        }
         t.extend(store)?;
         if from_cache && !t.has_latest_root(store)? {
+            count_full_scan();
             t = Timeline::scan(store)?;
         }
         let grok = matches!(store, SessionRef::Grok(_));
@@ -231,8 +279,16 @@ impl Timeline {
     /// That leaves the Grok view unchanged. If that is not enough, the oldest
     /// checkpoints are dropped down to [`GROK_CACHE_TRIM_BYTES`] and
     /// [`Timeline::trimmed`] is set, so the view no longer matches turns.
-    /// The last [`GROK_CACHE_TAIL`] checkpoints are always kept as they are.
+    /// The last [`GROK_CACHE_TAIL`] checkpoints are kept (not collapsed or
+    /// dropped). Every checkpoint first has its root id, category ids and
+    /// category count capped (see [`GROK_CACHE_MAX_CATEGORIES`]), far above
+    /// anything a real store writes, so a hostile store cannot make the tail
+    /// alone pass the cap. Should it still, only the newest checkpoint is
+    /// kept, without categories: the cache stays loadable and records the
+    /// scan position, so later ticks reuse it (no trend) instead of
+    /// rescanning until the store changes.
     pub fn bound_grok_cache(&mut self) -> Result<()> {
+        self.checkpoints.iter_mut().for_each(cap_grok_checkpoint);
         if serde_json::to_vec(self)?.len() <= GROK_CACHE_SOFT_BYTES {
             return Ok(());
         }
@@ -261,6 +317,11 @@ impl Timeline {
             self.checkpoints.drain(..drop);
             self.trimmed = true;
             len = serde_json::to_vec(self)?.len();
+        }
+        if len > GROK_CACHE_SOFT_BYTES {
+            let last = self.checkpoints.pop().map(|c| Checkpoint { categories: Vec::new(), ..c });
+            self.checkpoints = last.into_iter().collect();
+            self.trimmed = true;
         }
         Ok(())
     }
@@ -534,6 +595,36 @@ mod tests {
 
     fn turn(number: u64, input_tokens: u64, output_tokens: u64, model_calls: u64) -> UsageTurn {
         UsageTurn { number, input_tokens, output_tokens, model_calls, ..UsageTurn::default() }
+    }
+
+    #[test]
+    fn capped_grok_tail_always_fits_even_fully_escaped() {
+        // Worst case: every byte of every id escapes to six bytes of JSON.
+        let id = "\u{1}".repeat(4 * GROK_CACHE_MAX_ID_BYTES);
+        let cp = Checkpoint {
+            root_id: id.clone(),
+            categories: (0..4 * GROK_CACHE_MAX_CATEGORIES as u64).map(|n| (id.clone(), u64::MAX - n)).collect(),
+            used_tokens: u64::MAX,
+            ..Checkpoint::default()
+        };
+        let mut t = Timeline {
+            store_path: Some("/".repeat(4096)),
+            checkpoints: (0..GROK_CACHE_TAIL as u64).map(|n| Checkpoint { used_tokens: n + 1, ..cp.clone() }).collect(),
+            ..Timeline::default()
+        };
+        t.bound_grok_cache().unwrap();
+        assert_eq!(t.checkpoints.len(), GROK_CACHE_TAIL);
+        assert!(!t.trimmed);
+        assert!(serde_json::to_vec(&t).unwrap().len() <= GROK_CACHE_SOFT_BYTES);
+        let c = &t.checkpoints[0];
+        assert_eq!((c.root_id.len(), c.categories.len()), (GROK_CACHE_MAX_ID_BYTES, GROK_CACHE_MAX_CATEGORIES));
+    }
+
+    #[test]
+    fn truncation_keeps_char_boundaries() {
+        let mut s = "a\u{e9}".repeat(100);
+        truncate_bytes(&mut s, 4);
+        assert_eq!(s, "a\u{e9}a");
     }
 
     #[test]

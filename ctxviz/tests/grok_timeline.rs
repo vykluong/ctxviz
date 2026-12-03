@@ -5,7 +5,8 @@
 //! text, turns whose counts match but token sums do not, turn-number gaps,
 //! repeated ids, tied end times, the cache staying raw, and the Grok status
 //! line trend (an oversized cache is rebuilt; skipped only when the rebuilt
-//! cache cannot be saved or read back). Every value
+//! cache cannot be saved or read back; a hostile store too fat to cache as
+//! is capped and scanned once). Every value
 //! is invented (see `tests/common`). Binaries run with a temp `HOME` and
 //! every dir variable removed, so the real `~/.cursor` and `~/.grok` are
 //! never read or written.
@@ -13,7 +14,7 @@
 mod common;
 
 use common::{grok_turns_session, synthetic, synthetic_grok_turns as st, GrokSessionBuilder, GrokTurn, TempDir};
-use ctxviz::model::timeline::Timeline;
+use ctxviz::model::timeline::{self, Timeline};
 use ctxviz::source::grok::{self, GrokStore};
 use std::path::Path;
 
@@ -486,6 +487,38 @@ fn a_cache_still_too_large_keeps_the_newest_checkpoints() {
     let v = t.clone().view(&store);
     assert!(v.checkpoints.iter().all(|c| c.turn.is_none()));
     assert_eq!(Timeline::load_or_scan_at(&store, &cache).unwrap(), t);
+}
+
+#[test]
+fn a_hostile_store_is_scanned_once_and_its_cache_reused() {
+    let home = TempDir::new("grok-tl-hostile-fat");
+    // Many long category ids per root: the newest checkpoints alone would
+    // pass the cache cap as they are.
+    let cats: Vec<(String, String, u64)> =
+        (0..600).map(|i| (format!("c{i:03}_{}", "z".repeat(300)), String::new(), i + 1)).collect();
+    let cats: Vec<(&str, &str, u64)> = cats.iter().map(|(a, b, t)| (a.as_str(), b.as_str(), *t)).collect();
+    let roots: Vec<(usize, u64)> = (0..12u64).map(|k| (k as usize + 2, 1000 + 10 * k)).collect();
+    let store = GrokStore::open(common::grok_roots_session(&home, &roots, &cats).finish()).unwrap();
+    let full = Timeline::scan(&store).unwrap();
+    let tail = &full.checkpoints[full.checkpoints.len() - 8..];
+    assert!(serde_json::to_vec(tail).unwrap().len() as u64 > ctxviz::session::MAX_STATE_BYTES);
+
+    let cache = home.join("cache.json");
+    let before = timeline::full_scans();
+    let t = Timeline::load_or_scan_cached_at(&store, &cache).unwrap().expect("trend");
+    assert_eq!(timeline::full_scans(), before + 1);
+    assert!(std::fs::metadata(&cache).unwrap().len() <= ctxviz::session::MAX_STATE_BYTES);
+    assert_eq!(Timeline::load(&cache).as_ref(), Some(&t));
+    assert_eq!(t.checkpoints.len(), roots.len());
+    assert_eq!(t.checkpoints.last().unwrap().used_tokens, 1000 + 10 * 11);
+    assert!(t.checkpoints.iter().all(|c| c.categories.len() < cats.len()));
+    // Later ticks load the saved cache: no further scan, nothing rewritten.
+    let mtime = std::fs::metadata(&cache).unwrap().modified().unwrap();
+    for _ in 0..3 {
+        assert_eq!(Timeline::load_or_scan_cached_at(&store, &cache).unwrap().as_ref(), Some(&t));
+    }
+    assert_eq!(timeline::full_scans(), before + 1);
+    assert_eq!(std::fs::metadata(&cache).unwrap().modified().unwrap(), mtime);
 }
 
 /// [`run`] without `CTXVIZ_GROK_DIR` or `CTXVIZ_STATE_DIR` unless given.
