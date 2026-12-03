@@ -288,7 +288,8 @@ pub struct UsageTurns {
 /// identify turns. File order is kept, then, when every entry has an
 /// `endedAt`, entries are stably sorted by it. A repeated `turnId` keeps its
 /// last entry; entries are never merged by number. Numbers that do not
-/// start at 1 (or 0) or do not grow in the resulting order make the list
+/// start at 1 (or 0) or do not grow by exactly one in the resulting order
+/// (a gap, a repeat, a restart) make the list
 /// incomplete (see [`UsageTurns::complete`]). Only the last
 /// [`MAX_TURNS`] are kept. A field of the wrong type reads as absent
 /// (counts as 0).
@@ -321,7 +322,8 @@ pub fn read_usage_turns(session_dir: &Path) -> Option<UsageTurns> {
     turns.reverse();
     // Grok numbers turns on across a resume; a number that does not grow in
     // this order (a restart, a rewrite, a missing end time) is not trusted.
-    complete &= turns.windows(2).all(|w| w[0].number < w[1].number);
+    // A gap would leave a turn's segments to shift the later turns.
+    complete &= turns.windows(2).all(|w| w[0].number.checked_add(1) == Some(w[1].number));
     // Grok numbers the first turn 1: a list that starts later lost its head.
     complete &= turns.first().is_none_or(|t| t.number <= 1);
     if let Some(count) = v.get("session").and_then(|s| s.get("turnCount")).and_then(serde_json::Value::as_u64) {

@@ -199,7 +199,7 @@ pub struct ContextWindow {
     pub context_window_size: Option<u64>,
     #[serde(default, deserialize_with = "lenient")]
     pub total_input_tokens: Option<u64>,
-    /// Grok: tokens in the window right now (input only; falls after a compaction).
+    /// Grok: tokens in the window right now (the last turn's input plus output).
     #[serde(default, deserialize_with = "lenient")]
     pub context_tokens: Option<u64>,
     /// Grok: where the session auto-compacts, in percent.

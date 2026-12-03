@@ -381,7 +381,7 @@ Every file ctxviz writes lives in its state dir, `$CTXVIZ_STATE_DIR` when set, e
 | `current.json` | session the status line last saw: session id, store path, cwd, Kitty window id, model, the cursor dir the store was found in (`cursor_dir`), and the version of the ctxviz that wrote it (`ctxviz_version`). Rewritten on every status line update with an atomic rename, without fsync |
 | `tui.json` | TUI layout remembered across runs: explorer width set with `[` and `]` |
 | `open.log` | one line per failed `ctxviz open` (background launches have no window for stderr), rotated to `open.log.1` past 256 KiB |
-| `<agentId>.json` | timeline cache: checkpoints, last scanned rowid, last notified band (an id that fails the [id rules](#choosing-which-chat-to-read) gets a hashed `invalid-<md5>.json` name instead) |
+| `<agentId>.json` | timeline cache: checkpoints, last scanned rowid, last notified band (an id that fails the [id rules](#choosing-which-chat-to-read) gets a hashed `invalid-<md5>.json` name instead). A cache larger than 1 MiB is not read back; the status line then shows no trend for that session rather than rescanning on every update |
 | `pager/` | short-lived temp files for the TUI's `o` key, mode 0600, deleted after the pager exits |
 | `.<name>.tmp.*` | temp files of an atomic write interrupted before its rename; ones older than one hour are removed when `ctxviz tui` starts |
 

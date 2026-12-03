@@ -14,7 +14,8 @@
 //!
 //! Matching turns to roots: roots carry no turn id and no time of their own
 //! (field 26 is the session's creation time), so turns and model-call
-//! segments can only be matched by count. A captured session that was
+//! segments can only be matched by count, checked against the token totals
+//! each turn records (see [`align_turns`]). A captured session that was
 //! compacted and resumed showed what `usage.json` holds: entries in file
 //! order, one per turn, numbered on from before the resume (1, 2, 3, then 4),
 //! each with a stable `turnId` and an `endedAt` that only grows; a
@@ -173,8 +174,12 @@ impl Timeline {
 
     /// [`load_or_scan`](Self::load_or_scan) for the status line, which runs
     /// on every tick: `None` instead of a full scan when there is no usable
-    /// cache and the state dir cannot be written (a scan that can never be
-    /// saved would repeat on every tick). An empty `agent_id` gives `None`.
+    /// cache and either the state dir cannot be written or the cache file is
+    /// there but over [`session::MAX_STATE_BYTES`] (a Cursor cache is not
+    /// bounded, and a few fat Grok checkpoints can pass the cap). Either way
+    /// the scan could not be read back, so it would repeat on every tick.
+    /// The first tick still scans and saves; later ticks skip the trend. An
+    /// empty `agent_id` gives `None`.
     pub fn load_or_scan_cached<'a>(store: impl Into<SessionRef<'a>>, agent_id: &str) -> Result<Option<Timeline>> {
         if agent_id.is_empty() {
             return Ok(None);
@@ -188,8 +193,12 @@ impl Timeline {
             Some(c) if c.is_valid_for(store)? => (c.clone(), true),
             _ => (Timeline::new(store), false),
         };
-        if need_saveable && !from_cache && !path.parent().is_some_and(session::dir_writable) {
-            return Ok(None);
+        if need_saveable && !from_cache {
+            let oversized = cached.is_none()
+                && std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > session::MAX_STATE_BYTES);
+            if oversized || !path.parent().is_some_and(session::dir_writable) {
+                return Ok(None);
+            }
         }
         t.extend(store)?;
         if from_cache && !t.has_latest_root(store)? {
@@ -411,13 +420,17 @@ fn grok_segments(raw: &[Checkpoint]) -> Vec<Checkpoint> {
 
 /// Match `turns` (oldest first) to `segs` one to one: a compaction turn (id
 /// in `compactions`) takes one compaction segment; another turn takes one
-/// segment per model call, none of them a compaction; a turn without calls
-/// that is not a compaction takes none. The first segment can never be
-/// flagged (there is no earlier root to drop from), so a compaction turn
-/// there is taken on the turn's word. The match is accepted only when every
-/// segment is used, except at most one trailing segment (a turn still
+/// segment per model call, none of them a compaction, and its `inputTokens`
+/// plus `outputTokens` must equal the sum of their used tokens exactly (in
+/// the capture a root's used tokens were its call's input plus output: one
+/// call 29462 + 296 = 29758, two calls 59787 + 145 = 29914 + 30018). A turn
+/// without calls that is not a compaction takes none. The first segment can
+/// never be flagged (there is no earlier root to drop from), so a compaction
+/// turn there is taken on the turn's word. The match is accepted only when
+/// every segment is used, except at most one trailing segment (a turn still
 /// running, not yet in `usage.json`), which is kept as it is. `None`
-/// otherwise: equal usage across two calls (merged segments), a truncated
+/// otherwise: equal usage across two calls (merged segments, which also
+/// break the sums when the counts happen to cancel out), a truncated
 /// `usage.json`, or anything else that would shift turns against roots.
 fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<String>) -> Option<Vec<Checkpoint>> {
     let mut out = Vec::with_capacity(turns.len() + 1);
@@ -431,6 +444,12 @@ fn align_turns(segs: &[Checkpoint], turns: &[UsageTurn], compactions: &HashSet<S
         let run = segs.get(i..i.checked_add(take)?)?;
         let agrees = |(k, s): (usize, &Checkpoint)| s.compaction == is_compaction || (i + k == 0 && is_compaction);
         if !run.iter().enumerate().all(agrees) {
+            return None;
+        }
+        // Each call's root holds that call's input plus output, so the
+        // turn's totals must equal the sum over its segments exactly.
+        let sizes = run.iter().try_fold(0u64, |n, s| n.checked_add(s.used_tokens));
+        if !is_compaction && sizes != t.input_tokens.checked_add(t.output_tokens) {
             return None;
         }
         let last = run.last()?;

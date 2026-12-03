@@ -2,7 +2,9 @@
 //! the `usage.json` and `grok-compactions` sidecars. Covers an ordered
 //! multi-turn session with a compaction, a turn still running, missing,
 //! malformed, and oversized sidecars, a session with no root usage, hostile
-//! text, the cache staying raw, and the Grok status line trend. Every value
+//! text, turns whose counts match but token sums do not, turn-number gaps,
+//! repeated ids, tied end times, the cache staying raw, and the Grok status
+//! line trend (skipped when its cache cannot be read back). Every value
 //! is invented (see `tests/common`). Binaries run with a temp `HOME` and
 //! every dir variable removed, so the real `~/.cursor` and `~/.grok` are
 //! never read or written.
@@ -180,7 +182,7 @@ fn without_root_usage_the_turns_alone_give_the_series() {
     // One call: input + output. Two calls: the mean. Compaction: carried.
     assert_eq!(
         series(&v),
-        vec![(Some(1), 1000, false), (Some(2), 1570, false), (Some(3), 1570, true), (Some(4), 1200, false)]
+        vec![(Some(1), 1000, false), (Some(2), 1650, false), (Some(3), 1650, true), (Some(4), 1200, false)]
     );
     assert_eq!(v.checkpoints[0].ended_at_ms, Some(st::ENDED_AT_MS[0]));
     assert!(v.checkpoints.iter().all(|c| c.categories.is_empty()));
@@ -309,18 +311,22 @@ fn at(min: u64) -> String {
     format!("2025-01-02T{:02}:{:02}:00Z", 3 + min / 60, min % 60)
 }
 
-/// `(number, id, endedAt, calls)` entries: `(number, id number, minute, calls)`.
-fn entries(spec: &[(u64, u64, u64, u64)]) -> Vec<(u64, String, String, u64)> {
-    spec.iter().map(|&(n, id, min, calls)| (n, tid(id), at(min), calls)).collect()
+/// One turn: `(number, id number, minute, calls, input plus output tokens)`.
+type Spec = (u64, u64, u64, u64, u64);
+
+/// `(number, id, endedAt, calls, tokens)` entries from [`Spec`]s.
+fn entries(spec: &[Spec]) -> Vec<(u64, String, String, u64, u64)> {
+    spec.iter().map(|&(n, id, min, calls, total)| (n, tid(id), at(min), calls, total)).collect()
 }
 
-fn write_usage(b: &GrokSessionBuilder, spec: &[(u64, u64, u64, u64)], turn_count: Option<usize>) {
+fn write_usage(b: &GrokSessionBuilder, spec: &[Spec], turn_count: Option<usize>) {
     b.sidecar("usage.json", common::grok_usage_entries(&entries(spec), turn_count).to_string().as_bytes());
 }
 
 /// [`st::ROOTS`] with turns as a resumed session writes them: file order,
-/// numbers going on after the resume, the compaction as a zero-call turn.
-const RESUMED: [(u64, u64, u64, u64); 4] = [(1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 0), (4, 4, 20, 1)];
+/// numbers going on after the resume, the compaction as a zero-call turn,
+/// each turn's tokens the sum of its segments (1000, 1500 + 1800, 1200).
+const RESUMED: [Spec; 4] = [(1, 1, 1, 1, 1000), (2, 2, 2, 2, 3300), (3, 3, 3, 0, 0), (4, 4, 20, 1, 1200)];
 
 #[test]
 fn equal_usage_across_two_calls_falls_back() {
@@ -328,7 +334,7 @@ fn equal_usage_across_two_calls_falls_back() {
     // Calls 2 and 3 both report 1500, so their roots form one segment.
     let roots = [(2, 1000), (3, 1000), (4, 1500), (5, 1500), (6, 1500), (7, 1500), (8, 1800)];
     let b = common::grok_roots_session(&home, &roots, &[("system_prompt", "System prompt", 600)]);
-    write_usage(&b, &[(1, 1, 1, 1), (2, 2, 2, 1), (3, 3, 3, 1), (4, 4, 4, 1)], Some(4));
+    write_usage(&b, &[(1, 1, 1, 1, 1000), (2, 2, 2, 1, 1500), (3, 3, 3, 1, 1500), (4, 4, 4, 1, 1800)], Some(4));
     b.compactions(&[]);
     assert_eq!(series(&view(&b.finish())), vec![(None, 1000, false), (None, 1500, false), (None, 1800, false)]);
 }
@@ -347,7 +353,7 @@ fn a_resumed_session_like_the_capture_is_matched_by_order_and_id() {
     let home = TempDir::new("grok-tl-resumed-rewrite");
     let b = grok_turns_session(&home);
     let mut spec = RESUMED.to_vec();
-    spec.push((4, 4, 21, 1));
+    spec.push((4, 4, 21, 1, 1200));
     write_usage(&b, &spec, Some(4));
     b.compactions(&[&tid(3)]);
     let v = view(&b.finish());
@@ -358,7 +364,7 @@ fn a_resumed_session_like_the_capture_is_matched_by_order_and_id() {
     // interleaved, but the list is not trusted for matching.
     let home = TempDir::new("grok-tl-resumed-renumbered");
     let b = grok_turns_session(&home);
-    write_usage(&b, &[(1, 1, 1, 1), (2, 2, 2, 2), (3, 3, 3, 0), (1, 4, 20, 1)], Some(4));
+    write_usage(&b, &[(1, 1, 1, 1, 1000), (2, 2, 2, 2, 3300), (3, 3, 3, 0, 0), (1, 4, 20, 1, 1200)], Some(4));
     b.compactions(&[&tid(3)]);
     let path = b.finish();
     let u = grok::read_usage_turns(path.parent().unwrap()).unwrap();
@@ -382,7 +388,7 @@ fn a_truncated_usage_json_falls_back() {
     let home = TempDir::new("grok-tl-truncated-no-count");
     let roots = [(2, 1000), (3, 1100), (4, 1200), (5, 1300)];
     let b = common::grok_roots_session(&home, &roots, &[]);
-    write_usage(&b, &[(2, 2, 2, 1), (3, 3, 3, 1), (4, 4, 4, 1)], None);
+    write_usage(&b, &[(2, 2, 2, 1, 1000), (3, 3, 3, 1, 1100), (4, 4, 4, 1, 1200)], None);
     b.compactions(&[]);
     let v = view(&b.finish());
     assert_eq!(series(&v), roots.iter().map(|&(_, u)| (None, u, false)).collect::<Vec<_>>());
@@ -393,7 +399,7 @@ fn a_compaction_as_the_first_turn_is_matched() {
     let home = TempDir::new("grok-tl-first-compaction");
     let roots = [(2, 1800), (3, 1800), (4, 1200), (5, 1200)];
     let b = common::grok_roots_session(&home, &roots, &[]);
-    write_usage(&b, &[(1, 1, 1, 0), (2, 2, 2, 1)], Some(2));
+    write_usage(&b, &[(1, 1, 1, 0, 0), (2, 2, 2, 1, 1200)], Some(2));
     b.compactions(&[&tid(1)]);
     assert_eq!(series(&view(&b.finish())), vec![(Some(1), 1800, true), (Some(2), 1200, false)]);
 }
@@ -435,7 +441,7 @@ fn a_cache_that_would_pass_the_cap_is_collapsed_and_stays_incremental() {
     let roots: Vec<(usize, u64)> =
         (0..calls).flat_map(|k| (0..3).map(move |r| (3 * k as usize + 2 + r, 1000 + 10 * k))).collect();
     let b = common::grok_roots_session(&home, &roots, &cats);
-    let spec: Vec<(u64, u64, u64, u64)> = (1..=calls).map(|n| (n, n, n, 1)).collect();
+    let spec: Vec<Spec> = (1..=calls).map(|n| (n, n, n, 1, 1000 + 10 * (n - 1))).collect();
     write_usage(&b, &spec, Some(calls as usize));
     b.compactions(&[]);
     let path = b.finish();
@@ -463,7 +469,7 @@ fn a_cache_still_too_large_keeps_the_newest_checkpoints() {
     // 400 calls with one root each: nothing to collapse.
     let roots: Vec<(usize, u64)> = (0..400u64).map(|k| (k as usize + 2, 1000 + 10 * k)).collect();
     let b = common::grok_roots_session(&home, &roots, &cats);
-    let spec: Vec<(u64, u64, u64, u64)> = (1..=400).map(|n| (n, n, n, 1)).collect();
+    let spec: Vec<Spec> = (1..=400).map(|n| (n, n, n, 1, 1000 + 10 * (n - 1))).collect();
     write_usage(&b, &spec, Some(400));
     b.compactions(&[]);
     let path = b.finish();
@@ -557,4 +563,119 @@ fn a_read_only_state_dir_skips_the_trend() {
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(!text.contains("trend") && !text.trim().is_empty(), "{text}");
     assert_eq!(std::fs::read_dir(&state).unwrap().count(), 0);
+}
+
+#[test]
+fn an_oversized_cache_in_a_writable_state_dir_skips_the_trend() {
+    let root = TempDir::new("grok-tl-oversized-cache");
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    let b = grok_turns_session(&root.join("grok"));
+    b.usage_json(&st::TURNS).compactions(&[st::COMPACTION_ID]);
+    b.finish();
+    // A cache that was saved but cannot be read back (over the cap): a tick
+    // must not scan and save it again.
+    let state = root.join("state");
+    std::fs::create_dir(&state).unwrap();
+    let cache = state.join(format!("{}.json", st::SESSION_ID));
+    let big = vec![b' '; ctxviz::session::MAX_STATE_BYTES as usize + 1];
+    std::fs::write(&cache, &big).unwrap();
+    let grok = root.join("grok");
+    let out = run_with(&root, &[("CTXVIZ_GROK_DIR", &grok), ("CTXVIZ_STATE_DIR", &state)], &grok_payload());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(!text.contains("trend") && !text.trim().is_empty(), "{text}");
+    assert_eq!(std::fs::read(&cache).unwrap(), big);
+}
+
+#[test]
+fn equal_usage_that_cancels_out_in_the_counts_falls_back() {
+    let home = TempDir::new("grok-tl-cancel-out");
+    // Turn 1: two calls of 1000 (one merged segment). Turn 2: one call of
+    // 1100. Turn 3, still running: 1200. Counts alone (2 + 1 turns against
+    // three segments) would match with every turn shifted by one call.
+    let roots = [(2, 1000), (3, 1000), (4, 1000), (5, 1000), (6, 1100), (7, 1100), (8, 1200)];
+    let b = common::grok_roots_session(&home, &roots, &[]);
+    write_usage(&b, &[(1, 1, 1, 2, 2000), (2, 2, 2, 1, 1100)], Some(2));
+    b.compactions(&[]);
+    assert_eq!(series(&view(&b.finish())), vec![(None, 1000, false), (None, 1100, false), (None, 1200, false)]);
+
+    // The same counts with sums that agree are matched.
+    let home = TempDir::new("grok-tl-cancel-out-control");
+    let roots = [(2, 1000), (3, 1050), (4, 1100), (5, 1200)];
+    let b = common::grok_roots_session(&home, &roots, &[]);
+    write_usage(&b, &[(1, 1, 1, 2, 2050), (2, 2, 2, 1, 1100)], Some(2));
+    b.compactions(&[]);
+    assert_eq!(series(&view(&b.finish())), vec![(Some(1), 1050, false), (Some(2), 1100, false), (None, 1200, false)]);
+}
+
+#[test]
+fn a_turn_number_gap_without_a_turn_count_falls_back() {
+    let home = TempDir::new("grok-tl-number-gap");
+    let roots = [(2, 1000), (3, 1100), (4, 1200), (5, 1300)];
+    let b = common::grok_roots_session(&home, &roots, &[]);
+    // Turn 3 is missing; the sums alone would accept turn 4 on 1200 and take
+    // 1300 as a running turn.
+    write_usage(&b, &[(1, 1, 1, 1, 1000), (2, 2, 2, 1, 1100), (4, 4, 4, 1, 1200)], None);
+    b.compactions(&[]);
+    let path = b.finish();
+    assert!(!grok::read_usage_turns(path.parent().unwrap()).unwrap().complete);
+    assert_eq!(series(&view(&path)), roots.iter().map(|&(_, u)| (None, u, false)).collect::<Vec<_>>());
+}
+
+#[test]
+fn tied_end_times_keep_file_order() {
+    let numbers = |spec: &[Spec]| {
+        let home = TempDir::new("grok-tl-tied");
+        let b = common::grok_roots_session(&home, &[(2, 1000), (3, 1100)], &[]);
+        write_usage(&b, spec, None);
+        let u = grok::read_usage_turns(b.finish().parent().unwrap()).unwrap();
+        (u.turns.iter().map(|t| t.number).collect::<Vec<_>>(), u.complete)
+    };
+    assert_eq!(numbers(&[(1, 1, 5, 1, 1000), (2, 2, 5, 1, 1100)]), (vec![1, 2], true));
+    // A tie is not reordered by number: out of order in the file, untrusted.
+    assert_eq!(numbers(&[(2, 2, 5, 1, 1100), (1, 1, 5, 1, 1000)]), (vec![2, 1], false));
+}
+
+#[test]
+fn a_turn_id_reused_by_a_later_number_falls_back() {
+    let home = TempDir::new("grok-tl-dup-id");
+    let roots = [(2, 1000), (3, 1100), (4, 1200)];
+    let b = common::grok_roots_session(&home, &roots, &[]);
+    // Turn 3 carries turn 2's id: the last entry wins, leaving 1, 3.
+    write_usage(&b, &[(1, 1, 1, 1, 1000), (2, 2, 2, 1, 1100), (3, 2, 3, 1, 1200)], None);
+    b.compactions(&[]);
+    let path = b.finish();
+    let u = grok::read_usage_turns(path.parent().unwrap()).unwrap();
+    assert_eq!((u.turns.iter().map(|t| t.number).collect::<Vec<_>>(), u.complete), (vec![1, 3], false));
+    assert_eq!(series(&view(&path)), roots.iter().map(|&(_, u)| (None, u, false)).collect::<Vec<_>>());
+}
+
+#[test]
+fn zero_turns_match_only_a_single_running_segment() {
+    let home = TempDir::new("grok-tl-zero-turns");
+    let b = common::grok_roots_session(&home, &[(2, 1000), (3, 1000)], &[]);
+    write_usage(&b, &[], Some(0));
+    let path = b.finish();
+    let u = grok::read_usage_turns(path.parent().unwrap()).unwrap();
+    assert!(u.turns.is_empty() && u.complete);
+    assert_eq!(series(&view(&path)), vec![(None, 1000, false)]);
+
+    let home = TempDir::new("grok-tl-zero-turns-two");
+    let b = common::grok_roots_session(&home, &[(2, 1000), (3, 1100)], &[]);
+    write_usage(&b, &[], Some(0));
+    assert_eq!(series(&view(&b.finish())), vec![(None, 1000, false), (None, 1100, false)]);
+}
+
+#[test]
+fn read_compactions_keeps_the_newest_ids() {
+    let home = TempDir::new("grok-tl-compactions-cap");
+    let b = common::grok_roots_session(&home, &[(2, 1000)], &[]);
+    let extra = 5;
+    let ids: Vec<String> = (0..grok::MAX_TURNS + extra).map(|n| format!("c{n}")).collect();
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    b.compactions(&refs);
+    let got = grok::read_compactions(b.finish().parent().unwrap()).unwrap();
+    assert_eq!(got.len(), grok::MAX_TURNS);
+    assert!(ids[..extra].iter().all(|id| !got.contains(id)));
+    assert!(ids[extra..].iter().all(|id| got.contains(id)));
 }

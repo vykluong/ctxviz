@@ -316,7 +316,7 @@ pub mod synthetic_grok_turns {
             number: 2,
             id: "00000000-c0c0-4000-8000-000000000002",
             ended_at: "2025-01-02T03:04:20.250+00:00",
-            input: 3_100,
+            input: 3_260,
             output: 40,
             calls: 2,
         },
@@ -390,14 +390,16 @@ pub fn grok_roots_session(
     b
 }
 
-/// A `usage.json` value from `(turn number, turn id, endedAt, model calls)`
-/// entries, in the given order, with `session.turnCount` when given.
-pub fn grok_usage_entries(entries: &[(u64, String, String, u64)], turn_count: Option<usize>) -> Value {
+/// A `usage.json` value from `(turn number, turn id, endedAt, model calls,
+/// input plus output tokens)` entries, in the given order, with
+/// `session.turnCount` when given.
+pub fn grok_usage_entries(entries: &[(u64, String, String, u64, u64)], turn_count: Option<usize>) -> Value {
     let turns: Vec<Value> = entries
         .iter()
-        .map(|(n, id, ended, calls)| {
-            json!({"turnNumber": n, "turnId": id, "endedAt": ended, "inputTokens": 100 * calls,
-                   "outputTokens": 10 * calls, "modelCalls": calls, "turnCount": 1})
+        .map(|(n, id, ended, calls, total)| {
+            let output = (10 * calls).min(*total);
+            json!({"turnNumber": n, "turnId": id, "endedAt": ended, "inputTokens": total - output,
+                   "outputTokens": output, "modelCalls": calls, "turnCount": 1})
         })
         .collect();
     let mut v = json!({"sessionId": synthetic_grok_turns::SESSION_ID, "turns": turns});

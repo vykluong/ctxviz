@@ -97,7 +97,7 @@ Other keys seen (`schemaVersion`, `sessionId`, `origin`, `createdAtMs`, `title`,
 - Missing, oversized, not JSON, or without a `turns` array: no turns.
 - A numeric field of the wrong type counts as 0.
 - File order is kept. When every entry has an `endedAt`, entries are stably sorted by it. Turn numbers are never used to order or merge entries. A repeated `turnId` keeps its last entry. Only the last 10,000 turns are kept.
-- The list is complete only when no entry was skipped or cut, numbers start at 0 or 1 and grow in the final order, and `session.turnCount` (when present) equals the entry count. Only a complete list is aligned to roots.
+- The list is complete only when no entry was skipped or cut, numbers start at 0 or 1 and grow by exactly one from entry to entry in the final order (a gap, repeat, or restart makes it incomplete), and `session.turnCount` (when present) equals the entry count. Only a complete list is aligned to roots.
 
 Observed: a resumed session continues the numbering (turns 1, 2, 3, then 4 after the resume) with stable `turnId`s and growing `endedAt`, and `session.turnCount` counts every turn. A compaction is a turn entry with `modelCalls` 0 and all token counts 0.
 
@@ -125,11 +125,11 @@ When the store has a root with token details, the row uses the root's used token
 
 ## Timeline
 
-Grok writes a new root per step, with the same usage and a growing message list, so the raw root series repeats each model call. Roots carry no turn id and no time of their own (field 26 is the session's creation time), so roots and turns can only be matched by count.
+Grok writes a new root per step, with the same usage and a growing message list, so the raw root series repeats each model call. Roots carry no turn id and no time of their own (field 26 is the session's creation time), so roots and turns are matched by count and then checked against each turn's token totals.
 
 1. The raw scan (cached per session in the state dir) skips roots without usage and roots whose (message count, used tokens) pair was already seen, as for Cursor.
 2. `grok_segments` collapses that into one segment per model call: a run of roots with the same used tokens and no drop in message count becomes its last root. A drop in message count starts a new segment flagged as a compaction (`/compact` replaces the history while usage stays; this is the code's model of compaction, and the capture showed usage staying at about the same size after `/compact`).
-3. `align_turns` matches complete `usage.json` turns to segments, oldest first. A compaction turn (its id is in `grok-compactions`) takes one compaction segment. Any other turn takes one segment per model call, none of them a compaction. A turn with no calls that is not a compaction takes none. The first segment cannot be flagged (no earlier root), so a compaction turn there is taken on the turn's word. The match is accepted only when every segment is used, except at most one trailing segment (a turn still running), which is kept as is. Each accepted checkpoint carries its turn number and end time.
+3. `align_turns` matches complete `usage.json` turns to segments, oldest first. A compaction turn (its id is in `grok-compactions`) takes one compaction segment. Any other turn takes one segment per model call, none of them a compaction, and its `inputTokens + outputTokens` must equal the sum of those segments' used tokens exactly (the rule in force; there is no tolerance). The capture is why: a root's used tokens were its own call's input plus output. Turn 1 (one call) recorded 29462 + 296 = 29758, the root's used tokens; turn 4 recorded 30147 + 138 = 30285, likewise; turn 2 (two calls) recorded 59787 + 145 = 59932 = 29914 + 30018, its two segments. The check catches merged segments whose counts cancel out (two equal-usage calls merged into one segment, with the next turn's segment taken in its place), because the merged call is missing from the sum. A compaction turn records zero tokens and is not checked. A turn with no calls that is not a compaction takes none. The first segment cannot be flagged (no earlier root), so a compaction turn there is taken on the turn's word. The match is accepted only when every segment is used, except at most one trailing segment (a turn still running), which is kept as is. Each accepted checkpoint carries its turn number and end time.
 
 Fallbacks: when the match fails, `usage.json` is missing, malformed, or incomplete, or the cache was trimmed, the collapsed segment series is shown, with compactions from message-count drops. When no root carries usage at all, checkpoints are built from `usage.json` alone: input plus output divided by model calls (exact for a one-call turn, an estimate otherwise), a compaction turn keeps the previous size, and there are no categories.
 
@@ -151,4 +151,3 @@ Used by `snapshot`, `tui`, `watch`, and `doctor` without `--chat`.
 - Headless sessions (with `grok-headless` and `grok-trust-headless` sidecars) were seen in the listing but not tested.
 - `data.sqlite` under `agent-host/` and the `projects/` transcripts were not examined for content ctxviz could use.
 - A session open in two Grok processes at once, or one with a very long history (more than 10,000 turns), was not tested.
-- The status line payload's `context_tokens` is described in a code comment as input only; the capture showed input plus output for the turn observed.
