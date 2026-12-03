@@ -100,7 +100,7 @@ Initial public release.
 - State is written only under `~/.cursor/ctxviz` (or `$CTXVIZ_STATE_DIR`, which moves every state file), with directories 0700 and files 0600. Stdin payload, theme file, and state file reads are capped. Caveat: opening a WAL-mode store still makes SQLite create `store.db-wal` and `store.db-shm` next to it.
 - No network access and no telemetry.
 
-[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.3.0-rc.1...HEAD
-[0.3.0-rc.1]: https://github.com/vykluong/ctxviz/compare/v0.2.0-rc.1...v0.3.0-rc.1
+[Unreleased]: https://github.com/vykluong/ctxviz/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/vykluong/ctxviz/compare/v0.2.0-rc.1...v0.3.0
 [0.2.0-rc.1]: https://github.com/vykluong/ctxviz/compare/v0.1.0...v0.2.0-rc.1
 [0.1.0]: https://github.com/vykluong/ctxviz/releases/tag/v0.1.0
